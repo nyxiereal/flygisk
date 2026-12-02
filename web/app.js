@@ -1,7 +1,9 @@
 (() => {
   "use strict";
 
-  const REPORT_ENDPOINT = "/api/report";
+  const REPORT_ENDPOINT = document.documentElement.dataset.reportSource === "module"
+    ? "./report.json"
+    : "/api/report";
   const FETCH_TIMEOUT_MS = 10000;
 
   const elements = {
@@ -249,12 +251,12 @@
 
     if (hasLoadedReport) {
       elements.main.setAttribute("aria-busy", "true");
-      setStatus("loading", "Reloading snapshot from /api/report...", "Does not rerun module");
+      setStatus("loading", "Reloading saved report...", "Does not rerun module");
     } else {
       elements.main.hidden = false;
       elements.main.dataset.state = "loading";
       elements.main.setAttribute("aria-busy", "true");
-      setStatus("loading", "Loading report from /api/report...", "");
+      setStatus("loading", "Loading saved report...", "");
     }
 
     try {
@@ -271,14 +273,14 @@
         const statusLabel = response.statusText
           ? response.status + " " + response.statusText
           : String(response.status);
-        throw new Error("GET /api/report returned HTTP " + statusLabel + ".");
+        throw new Error("Reading the saved report failed with status " + statusLabel + ".");
       }
 
       let payload;
       try {
         payload = await response.json();
       } catch (_parseError) {
-        throw new Error("GET /api/report did not return valid JSON.");
+        throw new Error("The saved report is not valid JSON.");
       }
 
       const report = validateReport(payload);
@@ -289,7 +291,7 @@
       renderReport(report);
       setStatus(
         "ready",
-        "Immutable report loaded from /api/report.",
+        "Saved report loaded.",
         "Read at " + formatClockTime(new Date())
       );
     } catch (error) {
@@ -298,10 +300,10 @@
       }
 
       const message = timedOut
-        ? "Request to /api/report timed out after " + FETCH_TIMEOUT_MS / 1000 + " seconds."
+        ? "Reading the saved report timed out after " + FETCH_TIMEOUT_MS / 1000 + " seconds."
         : error instanceof Error && error.message
           ? error.message
-          : "Network request to /api/report failed.";
+          : "Could not read the saved report.";
 
       showError(message);
 
@@ -309,14 +311,14 @@
         elements.main.setAttribute("aria-busy", "false");
         setStatus(
           "error",
-          "Reload failed. Showing previously loaded report.",
-          "Check server and retry"
+          "Reload failed. Showing the previous report.",
+          "Check the report source and retry"
         );
       } else {
         elements.main.hidden = true;
         elements.main.dataset.state = "error";
         elements.main.setAttribute("aria-busy", "false");
-        setStatus("error", "Report unavailable.", "Retry to request /api/report");
+        setStatus("error", "Saved report unavailable.", "Retry to read the saved report");
       }
     } finally {
       window.clearTimeout(timeoutId);

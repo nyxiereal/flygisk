@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="dark">
     <title>Flygisk Lab</title>
-    <link rel="stylesheet" href="/style.css">
-    <script src="/app.js" defer></script>
+    <link rel="stylesheet" href="./style.css">
+    <script src="./app.js" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#report-main">Skip to report data</a>
@@ -38,14 +38,14 @@
             Reload report
           </button>
           <p class="control-hint">
-            Reads <code>GET /api/report</code> without rerunning the module.
+            Re-reads the saved report without rerunning the module.
           </p>
         </div>
       </header>
 
       <div class="status-bar" role="status" aria-live="polite" aria-atomic="true">
         <span class="status-dot" id="status-dot" data-tone="loading" aria-hidden="true"></span>
-        <span class="status-text" id="status-text">Loading report from /api/report...</span>
+        <span class="status-text" id="status-text">Loading saved report...</span>
         <span class="status-meta" id="status-meta"></span>
       </div>
 
@@ -121,7 +121,7 @@
         <section class="report-section" aria-labelledby="section-benchmark-heading">
           <div class="section-header">
             <h2 id="section-benchmark-heading">Benchmark measurements</h2>
-            <span class="section-note">Immutable snapshot from the completed run</span>
+            <span class="section-note">Saved report from the last completed run</span>
           </div>
           <div class="table-wrap">
             <table class="data-table data-table--three-col">
@@ -192,7 +192,7 @@
       <footer class="scope-footer" aria-labelledby="scope-heading">
         <h2 id="scope-heading">Scope and limits</h2>
         <p>
-          Flygisk Lab loads one trusted native module inside a standalone test process and displays the measured output from that completed run. Reloading re-reads the served JSON at <code>/api/report</code> without rerunning the module.
+          Flygisk Lab loads one trusted native module inside a standalone test process and displays the saved report from the last completed run. Reload report re-reads the saved report without rerunning the module. In the root manager, tap Action on Flygisk Lab to generate a new measurement, then open the WebUI or tap Reload report to display it.
         </p>
         <p>
           This runtime does not implement Zygisk, cannot load existing Zygisk modules, and performs no zygote injection, process hooking, root hiding, detector evasion, or third-party process modification.

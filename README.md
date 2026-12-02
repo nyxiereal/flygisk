@@ -10,6 +10,8 @@ Flygisk Lab runs inside its own explicit test process (`scope: "explicit-process
 
 Trusted native modules run directly inside the `flygisk-lab` process without a sandbox. Load only modules you built or inspect yourself.
 
+When packaged as a KernelSU or KOWSU module, the root manager runs `customize.sh` and `action.sh` with its own privileges. Those scripts launch `flygisk-lab`, and the sample module still runs only inside that standalone `flygisk-lab` process.
+
 Within that standalone boundary, the project is open to experiments with Rust C ABI layouts, module versioning, calling conventions, serialization, benchmarks, and Android arm64 device runs.
 
 ## Rust runtime and module format
@@ -54,7 +56,45 @@ scripts/test-android.sh <SERIAL>
 
 The test script runs the arm64 binary and sample module on the device identified by `<SERIAL>` and writes the measured output to `artifacts/android-arm64/report.json`.
 
+## KernelSU and KOWSU module
+
+You can package the Android arm64 build as a standard KernelSU or KOWSU module with a native WebUI.
+
+Build the Android binaries first, then create the module archive:
+
+```bash
+scripts/build-android.sh
+scripts/package-ksu.sh
+```
+
+`scripts/package-ksu.sh` reads `artifacts/android-arm64/flygisk-lab` and `artifacts/android-arm64/libflygisk_sample.so` and writes `artifacts/android-arm64/flygisk-lab-ksu.zip`.
+
+The module archive contains these files:
+
+- `module.prop`
+- `action.sh`
+- `customize.sh`
+- `skip_mount`
+- `bin/flygisk-lab`
+- `bin/libflygisk_sample.so`
+- `webroot/index.html`
+- `webroot/style.css`
+- `webroot/app.js`
+
+The zip archive omits `webroot/report.json`. During installation, `customize.sh` checks for ARM64 and Android 8 or later, sets executable permissions, and runs `action.sh` to generate the initial `webroot/report.json`. Each run of `action.sh` executes `flygisk-lab` with `bin/libflygisk_sample.so` for 100,000 iterations, writes the output to a temporary file, and atomically replaces `webroot/report.json`.
+
+The module includes `skip_mount` and installs no boot scripts or background HTTP listener. The WebUI reads only static files and `./report.json`. It never runs privileged shell commands or calls the KernelSU JavaScript bridge.
+
+To install and use the module in Supermanager:
+
+1. Open Modules, choose Install, and select `artifacts/android-arm64/flygisk-lab-ksu.zip`.
+2. Reboot if the manager requests it.
+3. Tap Open on Flygisk Lab to view the saved report in the native WebUI.
+4. Tap Action on Flygisk Lab to generate a new measurement, then tap Open or Reload report to display the updated result.
+
 ## Web interface
+
+The same static WebUI runs in both the standalone HTTP server and the native KernelSU or KOWSU module.
 
 The `serve` command exposes the static UI and the report from the completed run on four local paths:
 
@@ -63,13 +103,15 @@ The `serve` command exposes the static UI and the report from the completed run 
 - `/app.js`: `web/app.js`
 - `/api/report`: measured JSON report for that run
 
-The WebUI uses plain HTML, CSS, and JavaScript with no framework, build step, Node dependency, or external network requests. The Reload report button re-reads `GET /api/report` and displays the immutable snapshot from the completed run without rerunning the module.
+In the packaged module, `scripts/package-ksu.sh` adds `data-report-source="module"` to `webroot/index.html` so `webroot/app.js` reads `./report.json` instead of `/api/report`.
+
+The WebUI uses plain HTML, CSS, and JavaScript with no framework, build step, Node dependency, or external network requests. The Reload report button re-reads the saved report without rerunning the module. In the root manager, use the Action button to generate a new measurement, then open the WebUI or tap Reload report to display it.
 
 The UI and report display measured values from the standalone process only. They make no stealth, root-hiding, detection, or comparative performance claims.
 
 ## Report JSON schema
 
-`GET /api/report` and `artifacts/android-arm64/report.json` use schema version 1:
+`GET /api/report`, `artifacts/android-arm64/report.json`, and the module's `webroot/report.json` use schema version 1:
 
 ```json
 {

@@ -1,0 +1,14 @@
+[package]
+name = "flygisk-lab"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+flygisk-api.workspace = true
+libloading.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc.workspace = true

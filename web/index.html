@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>Flygisk Lab</title>
+    <link rel="stylesheet" href="/style.css">
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#report-main">Skip to report data</a>
+
+    <div class="page-shell">
+      <header class="masthead">
+        <div class="brand-block">
+          <svg
+            class="brand-mark"
+            width="28"
+            height="28"
+            viewBox="0 0 28 28"
+            fill="none"
+            aria-hidden="true"
+          >
+            <rect x="2" y="2" width="24" height="24" rx="5" fill="#1a2d2e" stroke="#4c8c88" stroke-width="1.5"/>
+            <rect x="7" y="7" width="14" height="4" rx="1.5" fill="#6db5b0"/>
+            <rect x="7" y="13" width="9" height="3.5" rx="1.5" fill="#e1e6e6"/>
+            <rect x="7" y="18.5" width="4" height="2.5" rx="1" fill="#889698"/>
+          </svg>
+          <div>
+            <h1>Flygisk Lab</h1>
+            <p class="subtitle">Measured report for an explicitly loaded Rust C ABI module.</p>
+          </div>
+        </div>
+
+        <div class="header-controls">
+          <button type="button" id="reload-button" class="tonal-button">
+            Reload report
+          </button>
+          <p class="control-hint">
+            Reads <code>GET /api/report</code> without rerunning the module.
+          </p>
+        </div>
+      </header>
+
+      <div class="status-bar" role="status" aria-live="polite" aria-atomic="true">
+        <span class="status-dot" id="status-dot" data-tone="loading" aria-hidden="true"></span>
+        <span class="status-text" id="status-text">Loading report from /api/report...</span>
+        <span class="status-meta" id="status-meta"></span>
+      </div>
+
+      <section id="error-panel" class="error-panel" role="alert" hidden>
+        <div class="error-copy">
+          <h2 class="error-title">Could not load report</h2>
+          <p id="error-message" class="error-message"></p>
+        </div>
+        <button type="button" id="retry-button" class="tonal-button error-retry">
+          Retry
+        </button>
+      </section>
+
+      <main id="report-main" data-state="loading" aria-busy="true">
+        <section class="editorial-strip" aria-labelledby="summary-heading">
+          <h2 id="summary-heading" class="visually-hidden">Primary benchmark measurements</h2>
+          <div class="lead-metric">
+            <span class="metric-label">Time per call</span>
+            <p class="metric-figure num" id="hero-ns-per-call" data-slot="medium"></p>
+            <p class="metric-detail" id="hero-iterations" data-slot="short"></p>
+          </div>
+          <div class="lead-metric">
+            <span class="metric-label">Total elapsed</span>
+            <p class="metric-figure num" id="hero-elapsed" data-slot="medium"></p>
+            <p class="metric-detail wrap-anywhere" id="hero-module" data-slot="short"></p>
+          </div>
+        </section>
+
+        <section class="report-section" aria-labelledby="section-module-heading">
+          <div class="section-header">
+            <h2 id="section-module-heading">Module and runtime</h2>
+            <span class="scope-chip mono" id="scope-badge" data-slot="short"></span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table data-table--two-col">
+              <caption class="visually-hidden">Module identity, ABI version, and host platform</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Field</th>
+                  <th scope="col">Value</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Module name</th>
+                  <td class="mono wrap-anywhere" id="field-module-name" data-slot="medium"></td>
+                </tr>
+                <tr>
+                  <th scope="row">ABI version</th>
+                  <td class="mono num" id="field-abi-version" data-slot="short"></td>
+                </tr>
+                <tr>
+                  <th scope="row">Execution scope</th>
+                  <td class="mono" id="field-scope" data-slot="short"></td>
+                </tr>
+                <tr>
+                  <th scope="row">Operating system</th>
+                  <td id="field-platform-os" data-slot="short"></td>
+                </tr>
+                <tr>
+                  <th scope="row">Architecture</th>
+                  <td class="mono" id="field-platform-arch" data-slot="short"></td>
+                </tr>
+                <tr>
+                  <th scope="row">Report schema</th>
+                  <td class="mono num" id="field-schema-version" data-slot="short"></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="report-section" aria-labelledby="section-benchmark-heading">
+          <div class="section-header">
+            <h2 id="section-benchmark-heading">Benchmark measurements</h2>
+            <span class="section-note">Immutable snapshot from the completed run</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table data-table--three-col">
+              <caption class="visually-hidden">Measured benchmark timings, iteration count, and checksum</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Metric</th>
+                  <th scope="col">Measured</th>
+                  <th scope="col">Raw JSON value</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Time per call</th>
+                  <td class="num" id="field-ns-per-call" data-slot="short"></td>
+                  <td class="mono num" id="field-ns-per-call-raw" data-slot="short"></td>
+                </tr>
+                <tr>
+                  <th scope="row">Total elapsed</th>
+                  <td class="num" id="field-elapsed" data-slot="short"></td>
+                  <td class="mono num" id="field-elapsed-raw" data-slot="medium"></td>
+                </tr>
+                <tr>
+                  <th scope="row">Iterations</th>
+                  <td class="num" id="field-iterations" data-slot="short"></td>
+                  <td class="mono num" id="field-iterations-raw" data-slot="short"></td>
+                </tr>
+                <tr>
+                  <th scope="row">Checksum</th>
+                  <td class="mono wrap-anywhere" colspan="2" id="field-checksum" data-slot="wide"></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="report-section" aria-labelledby="section-process-heading">
+          <div class="section-header">
+            <h2 id="section-process-heading">Process memory</h2>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table data-table--three-col">
+              <caption class="visually-hidden">Standalone test process ID and resident set size</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Metric</th>
+                  <th scope="col">Measured</th>
+                  <th scope="col">Raw JSON value</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Process ID</th>
+                  <td class="mono num" id="field-pid" data-slot="short"></td>
+                  <td class="mono num" id="field-pid-raw" data-slot="short"></td>
+                </tr>
+                <tr>
+                  <th scope="row">Resident set size (RSS)</th>
+                  <td class="num" id="field-rss" data-slot="short"></td>
+                  <td class="mono num" id="field-rss-raw" data-slot="short"></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+
+      <footer class="scope-footer" aria-labelledby="scope-heading">
+        <h2 id="scope-heading">Scope and limits</h2>
+        <p>
+          Flygisk Lab loads one trusted native module inside a standalone test process and displays the measured output from that completed run. Reloading re-reads the served JSON at <code>/api/report</code> without rerunning the module.
+        </p>
+        <p>
+          This runtime does not implement Zygisk, cannot load existing Zygisk modules, and performs no zygote injection, process hooking, root hiding, detector evasion, or third-party process modification.
+        </p>
+      </footer>
+    </div>
+  </body>
+</html>

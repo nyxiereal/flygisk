@@ -1,0 +1,4 @@
+/target/
+/artifacts/
+/.zvec-grep/
+__pycache__/

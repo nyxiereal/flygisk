@@ -1,0 +1,828 @@
+use crate::companion::Companion;
+use crate::control::{self, Paths, State};
+use crate::modules;
+use flygisk_abi::config::{AppPolicy, MODULE_DIR};
+use flygisk_abi::ipc::*;
+use flygisk_abi::zygisk::{PROCESS_GRANTED_ROOT, PROCESS_ON_DENYLIST};
+use flygisk_abi::EntryArgs;
+use flygisk_ptracer::{InjectionResult, MonitorConfig};
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+static STOP: AtomicBool = AtomicBool::new(false);
+extern "C" fn stop_handler(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+pub fn private_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if !metadata.file_type().is_dir() || metadata.uid() != unsafe { libc::geteuid() } =>
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "runtime directory must be owned by daemon uid and must not be a symlink",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(path)?,
+        Err(error) => return Err(error),
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+pub fn daemon_lock(data: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(data.join("daemon.lock"))?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "daemon is running or starting",
+        ));
+    }
+    Ok(file)
+}
+
+pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of_val(&credentials) as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut credentials as *mut libc::ucred).cast(),
+            &mut size,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if size as usize != std::mem::size_of_val(&credentials) {
+        return Err(io::Error::other("invalid peer credentials"));
+    }
+    Ok(credentials.uid)
+}
+
+struct BoundSocket {
+    listener: UnixListener,
+    path: PathBuf,
+}
+impl BoundSocket {
+    fn new(path: PathBuf) -> io::Result<Self> {
+        if fs::symlink_metadata(&path).is_ok() {
+            fs::remove_file(&path)?;
+        }
+        let listener = UnixListener::bind(&path)?;
+        let result = Self { listener, path };
+        fs::set_permissions(&result.path, fs::Permissions::from_mode(0o600))?;
+        result.listener.set_nonblocking(true)?;
+        Ok(result)
+    }
+}
+impl Drop for BoundSocket {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+struct Shared {
+    state: Mutex<State>,
+    companion64: Mutex<Option<Companion>>,
+    companion32: Mutex<Option<Companion>>,
+    registered_umounts: Mutex<BTreeSet<String>>,
+    process_sock_addr: String,
+    zygote64_pid: Arc<AtomicU32>,
+    zygote32_pid: Arc<AtomicU32>,
+}
+
+fn collect_init_module_mount_points() -> Vec<String> {
+    let Ok(mounts) = flygisk_ksu::umount::list_module_mounts(1) else {
+        return Vec::new();
+    };
+    let mut unique: BTreeSet<String> = BTreeSet::new();
+    for m in mounts {
+        unique.insert(m.mount_point);
+    }
+    let mut targets: Vec<String> = unique.into_iter().collect();
+    targets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| b.cmp(a)));
+    targets
+}
+
+fn sync_ksu_try_umount(shared: &Shared) -> (bool, Vec<String>) {
+    let targets = collect_init_module_mount_points();
+    if targets.is_empty() {
+        return (true, targets);
+    }
+    let pending: Vec<String> = {
+        let Ok(reg) = lock(&shared.registered_umounts) else {
+            return (false, targets);
+        };
+        targets
+            .iter()
+            .filter(|p| !reg.contains(p.as_str()))
+            .cloned()
+            .collect()
+    };
+    if pending.is_empty() {
+        return (true, targets);
+    }
+    let Ok(state) = lock(&shared.state) else {
+        return (false, targets);
+    };
+    let mut newly_added = Vec::new();
+    let mut all_ok = true;
+    for path in &pending {
+        if state.ksu.add_try_umount(Path::new(path)).is_ok() {
+            newly_added.push(path.clone());
+        } else {
+            all_ok = false;
+        }
+    }
+    drop(state);
+    if !newly_added.is_empty() {
+        if let Ok(mut reg) = lock(&shared.registered_umounts) {
+            for p in newly_added {
+                reg.insert(p);
+            }
+        }
+    }
+    (all_ok, targets)
+}
+
+fn lock<T>(value: &Mutex<T>) -> io::Result<std::sync::MutexGuard<'_, T>> {
+    value
+        .lock()
+        .map_err(|_| io::Error::other("daemon state lock was poisoned"))
+}
+
+fn dispatch_control(shared: &Shared, reader: &mut WireReader<'_>) -> io::Result<Vec<u8>> {
+    let count = reader.read_u16()? as usize;
+    if count > 32 {
+        return Err(io::Error::other("too many control arguments"));
+    }
+    let mut args = Vec::with_capacity(count);
+    for _ in 0..count {
+        args.push(reader.read_str16()?);
+    }
+    let companion64 = lock(&shared.companion64)?
+        .as_mut()
+        .map(Companion::is_alive)
+        .transpose()?
+        .unwrap_or(false);
+    let companion32 = lock(&shared.companion32)?
+        .as_mut()
+        .map(Companion::is_alive)
+        .transpose()?
+        .unwrap_or(false);
+    let mut state = lock(&shared.state)?;
+    state.companion64 = companion64;
+    state.companion32 = companion32;
+    let (status, response) = match state.command(&args) {
+        Ok(text) => (STATUS_OK, text),
+        Err(error) => (STATUS_ERR, error.to_string()),
+    };
+    let mut response_writer = WireWriter::new(status);
+    response_writer.push_str32(&response);
+    Ok(response_writer.into_bytes())
+}
+
+fn serve_control(stream: &UnixStream, shared: &Shared) -> io::Result<()> {
+    if peer_uid(stream)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "root peer required",
+        ));
+    }
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(2)))?;
+    let (payload, raw_fds) = recv_frame(stream.as_raw_fd(), 64 * 1024)?;
+    for fd in raw_fds {
+        unsafe { libc::close(fd) };
+    }
+    let mut reader = WireReader::new(&payload);
+    if reader.read_u8()? != OP_CTL_COMMAND {
+        return Err(io::Error::other(
+            "control socket only accepts control commands",
+        ));
+    }
+    send_frame(
+        stream.as_raw_fd(),
+        &dispatch_control(shared, &mut reader)?,
+        &[],
+    )
+}
+
+fn package_from_process(nice_name: &str, app_data_dir: &str) -> String {
+    if !app_data_dir.is_empty() {
+        if let Some(pkg) = app_data_dir.trim_end_matches('/').rsplit('/').next() {
+            if control::valid_package(pkg) {
+                return pkg.to_owned();
+            }
+        }
+    }
+    nice_name.split(':').next().unwrap_or(nice_name).to_owned()
+}
+
+fn serve_process_session(stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> {
+    if peer_uid(&stream)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "root peer required",
+        ));
+    }
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
+
+    // Per-connection module index -> id mapping populated during OP_GET_PROCESS_PLAN.
+    let mut session_modules: Vec<String> = Vec::new();
+
+    loop {
+        let (payload, raw_fds) = match recv_frame(stream.as_raw_fd(), 64 * 1024) {
+            Ok(v) => v,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        for fd in raw_fds {
+            unsafe { libc::close(fd) };
+        }
+        let mut reader = WireReader::new(&payload);
+        let op = reader.read_u8()?;
+
+        match op {
+            OP_HELLO_ZYGOTE => {
+                let abi_bits = reader.read_u8()?;
+                let pid = reader.read_i32()?;
+                let debug_log = {
+                    let mut state = lock(&shared.state)?;
+                    if pid > 0 {
+                        if abi_bits == 64 {
+                            state.zygote64_pid = Some(pid as u32);
+                            shared.zygote64_pid.store(pid as u32, Ordering::SeqCst);
+                        } else if abi_bits == 32 {
+                            state.zygote32_pid = Some(pid as u32);
+                            shared.zygote32_pid.store(pid as u32, Ordering::SeqCst);
+                        }
+                    }
+                    let _ = control::append_log(
+                        &state.paths.log,
+                        &format!("zygote{abi_bits} connected pid={pid}"),
+                    );
+                    state.config.debug_log
+                };
+                let mut reply = WireWriter::new(STATUS_OK);
+                reply.push_u8(if debug_log { 1 } else { 0 });
+                reply.push_str16(&shared.process_sock_addr);
+                send_frame(stream.as_raw_fd(), &reply.into_bytes(), &[])?;
+                return Ok(());
+            }
+            OP_GET_PROCESS_PLAN => {
+                let abi_bits = reader.read_u8()? as u32;
+                let uid = reader.read_u32()?;
+                let _pid = reader.read_i32()?;
+                let is_system_server = reader.read_u8()? != 0;
+                let nice_name = reader.read_str16()?;
+                let app_data_dir = reader.read_str16()?;
+
+                let pkg = package_from_process(&nice_name, &app_data_dir);
+                let (flags, mut policy_bits, mod_list, want_umount, ksu_umount) = {
+                    let state = lock(&shared.state)?;
+                    let (granted_root, ksu_umount) = state.ksu.query_uid_flags(uid);
+                    let app_policy = state.config.app_policy(&pkg);
+
+                    let mut flags = 0u32;
+                    if granted_root {
+                        flags |= PROCESS_GRANTED_ROOT;
+                    }
+                    let on_denylist = match app_policy {
+                        AppPolicy::Allow => false,
+                        AppPolicy::Umount | AppPolicy::StealthSkip => true,
+                        AppPolicy::Auto => ksu_umount && !granted_root && !is_system_server && uid >= 10000,
+                    };
+                    if on_denylist {
+                        flags |= PROCESS_ON_DENYLIST;
+                    }
+
+                    let mut pbits = 0u32;
+                    if !is_system_server && app_policy == AppPolicy::StealthSkip {
+                        pbits |= POLICY_SKIP_INJECTION;
+                    }
+                    let want_umount = !is_system_server && state.config.strict_umount && on_denylist;
+                    if state.config.self_unload {
+                        pbits |= POLICY_SELF_UNLOAD;
+                    }
+                    if state.config.restore_plt {
+                        pbits |= POLICY_RESTORE_PLT;
+                    }
+                    if state.config.restore_jni {
+                        pbits |= POLICY_RESTORE_JNI;
+                    }
+                    if state.config.debug_log {
+                        pbits |= POLICY_DEBUG_LOG;
+                    }
+
+                    let scanned = modules::scan(&state.paths.modules, &state.config)
+                        .unwrap_or_default();
+                    let active: Vec<modules::Module> = scanned
+                        .into_iter()
+                        .filter(|m| {
+                            m.enabled
+                                && m.selected
+                                && ((abi_bits == 64 && m.has64) || (abi_bits == 32 && m.has32))
+                        })
+                        .collect();
+                    (flags, pbits, active, want_umount, ksu_umount)
+                };
+
+                let mut fallback_umount_targets: Vec<String> = Vec::new();
+                if want_umount {
+                    let (ksu_synced, targets) = sync_ksu_try_umount(&shared);
+                    if !(ksu_umount && ksu_synced) {
+                        policy_bits |= POLICY_UMOUNT;
+                        fallback_umount_targets = targets;
+                    }
+                }
+
+                session_modules.clear();
+                let mut open_files: Vec<File> = Vec::new();
+                let mut wire_specs: Vec<(u16, String)> = Vec::new();
+
+                if (policy_bits & POLICY_SKIP_INJECTION) == 0 {
+                    for m in mod_list {
+                        let Ok(lib_path) = modules::module_library(&m.id, abi_bits) else {
+                            continue;
+                        };
+                        let _ = modules::label_library(&lib_path);
+                        let Ok(file) = OpenOptions::new()
+                            .read(true)
+                            .custom_flags(libc::O_CLOEXEC)
+                            .open(&lib_path)
+                        else {
+                            continue;
+                        };
+                        let idx = session_modules.len() as u16;
+                        session_modules.push(m.id.clone());
+                        wire_specs.push((idx, m.id));
+                        open_files.push(file);
+                    }
+                }
+
+                let mut w = WireWriter::new(STATUS_OK);
+                w.push_u32(flags);
+                w.push_u32(policy_bits);
+                w.push_u16(wire_specs.len() as u16);
+                for (idx, id) in &wire_specs {
+                    w.push_u16(*idx);
+                    w.push_str16(id);
+                }
+                w.push_u16(fallback_umount_targets.len().min(u16::MAX as usize) as u16);
+                for path in fallback_umount_targets.iter().take(u16::MAX as usize) {
+                    w.push_str16(path);
+                }
+                let raw_fds: Vec<i32> = open_files.iter().map(AsRawFd::as_raw_fd).collect();
+                let first_batch = raw_fds.len().min(MAX_FDS_PER_MSG);
+                send_frame(stream.as_raw_fd(), &w.into_bytes(), &raw_fds[..first_batch])?;
+                let mut offset = first_batch;
+                while offset < raw_fds.len() {
+                    let end = (offset + MAX_FDS_PER_MSG).min(raw_fds.len());
+                    send_frame(stream.as_raw_fd(), &[STATUS_OK], &raw_fds[offset..end])?;
+                    offset = end;
+                }
+                drop(open_files);
+            }
+            OP_GET_MODULE_DIR => {
+                let idx = reader.read_u16()? as usize;
+                let Some(id) = session_modules.get(idx) else {
+                    send_frame(stream.as_raw_fd(), &[STATUS_ERR], &[])?;
+                    continue;
+                };
+                match modules::module_directory(id).and_then(|dir| {
+                    OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                        .open(&dir)
+                }) {
+                    Ok(dir_file) => {
+                        send_frame(stream.as_raw_fd(), &[STATUS_OK], &[dir_file.as_raw_fd()])?;
+                    }
+                    Err(_) => {
+                        send_frame(stream.as_raw_fd(), &[STATUS_ERR], &[])?;
+                    }
+                }
+            }
+            OP_CONNECT_COMPANION => {
+                let abi = reader.read_u8()? as u32;
+                let idx = reader.read_u16()? as usize;
+                let Some(id) = session_modules.get(idx) else {
+                    send_frame(stream.as_raw_fd(), &[STATUS_ERR], &[])?;
+                    continue;
+                };
+                let res = {
+                    let mut companion = lock(match abi {
+                        64 => &shared.companion64,
+                        32 => &shared.companion32,
+                        _ => {
+                            send_frame(stream.as_raw_fd(), &[STATUS_ERR], &[])?;
+                            continue;
+                        }
+                    })?;
+                    companion
+                        .as_mut()
+                        .ok_or_else(|| io::Error::other("companion ABI unavailable"))
+                        .and_then(|c| c.connect(id, abi))
+                };
+                match res {
+                    Ok(client) => {
+                        send_frame(stream.as_raw_fd(), &[STATUS_OK], &[client.as_raw_fd()])?;
+                    }
+                    Err(_) => {
+                        send_frame(stream.as_raw_fd(), &[STATUS_ERR], &[])?;
+                    }
+                }
+            }
+            OP_REPORT_EVENT => {
+                let kind = reader.read_u8()?;
+                let uid = reader.read_u32()?;
+                let pid = reader.read_i32()?;
+                let loaded_modules = reader.read_u16()?;
+                let unloaded_self = reader.read_u8()? != 0;
+                let umounted = reader.read_u8()? != 0;
+                let nice_name = reader.read_str16()?;
+
+                let mut state = lock(&shared.state)?;
+                match kind {
+                    EVENT_APP_DONE => {
+                        state.apps_specialized = state.apps_specialized.saturating_add(1);
+                        if unloaded_self {
+                            state.apps_self_unloaded = state.apps_self_unloaded.saturating_add(1);
+                        }
+                        if umounted {
+                            state.apps_umounted = state.apps_umounted.saturating_add(1);
+                        }
+                    }
+                    EVENT_SERVER_DONE => {
+                        state.server_specialized = state.server_specialized.saturating_add(1);
+                    }
+                    EVENT_ZYGOTE_HOOKED => {
+                        if nice_name == "zygote64" {
+                            state.zygote64_injected = true;
+                            if pid > 0 {
+                                state.zygote64_pid = Some(pid as u32);
+                            }
+                        } else if nice_name == "zygote" {
+                            state.zygote32_injected = true;
+                            if pid > 0 {
+                                state.zygote32_pid = Some(pid as u32);
+                            }
+                        }
+                        let _ = control::append_log(
+                            &state.paths.log,
+                            &format!("zygote JNI hooks active: {nice_name} pid={pid}"),
+                        );
+                    }
+                    _ => {}
+                }
+                if state.config.debug_log || kind == EVENT_SERVER_DONE {
+                    let _ = control::append_log(
+                        &state.paths.log,
+                        &format!(
+                            "event={kind} pid={pid} uid={uid} name={nice_name} mods={loaded_modules} unload={unloaded_self} umount={umounted}"
+                        ),
+                    );
+                }
+                return Ok(());
+            }
+            _ => {
+                send_frame(stream.as_raw_fd(), &[STATUS_ERR], &[])?;
+                return Ok(());
+            }
+        }
+    }
+}
+
+pub fn run() -> io::Result<()> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "daemon requires root",
+        ));
+    }
+    let paths = Paths::default();
+    private_dir(&paths.data)?;
+    let _lock = daemon_lock(&paths.data)?;
+    let mut random = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let mut process_sock_addr = String::with_capacity(41);
+    process_sock_addr.push('\0');
+    process_sock_addr.push_str("flygisk-");
+    for byte in random {
+        process_sock_addr.push_str(&format!("{byte:02x}"));
+    }
+    let process_socket = bind_unix_listener(process_sock_addr.as_bytes(), true)?;
+    let boot_socket = bind_unix_listener(BOOT_ABSTRACT_SOCK, true)?;
+    let control_socket = BoundSocket::new(paths.ctl.clone())?;
+    let mut state = State::load(paths.clone(), true)?;
+    let scanned_modules = modules::scan(&paths.modules, &state.config).unwrap_or_default();
+    let _ = modules::label_libraries(&scanned_modules);
+    for file in [
+        "system/lib64/libflygisk.so",
+        "system/lib/libflygisk.so",
+        "lib64/libflygisk.so",
+        "lib/libflygisk.so",
+    ] {
+        let path = Path::new(MODULE_DIR).join(file);
+        if path.is_file() {
+            let _ = modules::label_library(&path);
+        }
+    }
+    let exe = std::env::current_exe()?;
+    let companion64 = if usize::BITS == 64 {
+        Companion::spawn(&exe, 64).ok()
+    } else {
+        None
+    };
+    let cp32 = Path::new(MODULE_DIR).join("bin/flygisk-cp32");
+    let companion32 = if usize::BITS == 32 {
+        Companion::spawn(&exe, 32).ok()
+    } else if cp32.is_file() {
+        Companion::spawn(&cp32, 32).ok()
+    } else {
+        None
+    };
+    state.companion64 = companion64.is_some();
+    state.companion32 = companion32.is_some();
+    let debug_log = state.config.debug_log;
+    control::append_log(
+        &paths.log,
+        &format!(
+            "flygiskd started pid={} cp64={} cp32={}",
+            std::process::id(),
+            state.companion64,
+            state.companion32
+        ),
+    )?;
+    let zygote64_pid = Arc::new(AtomicU32::new(0));
+    let zygote32_pid = Arc::new(AtomicU32::new(0));
+    let shared = Arc::new(Shared {
+        state: Mutex::new(state),
+        companion64: Mutex::new(companion64),
+        companion32: Mutex::new(companion32),
+        registered_umounts: Mutex::new(BTreeSet::new()),
+        process_sock_addr: process_sock_addr.clone(),
+        zygote64_pid: Arc::clone(&zygote64_pid),
+        zygote32_pid: Arc::clone(&zygote32_pid),
+    });
+    let _ = sync_ksu_try_umount(&shared);
+
+    STOP.store(false, Ordering::Relaxed);
+    let mut old_int: libc::sigaction = unsafe { std::mem::zeroed() };
+    let mut old_term: libc::sigaction = unsafe { std::mem::zeroed() };
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = stop_handler as *const () as usize;
+    unsafe {
+        libc::sigemptyset(&mut action.sa_mask);
+    }
+    if unsafe { libc::sigaction(libc::SIGINT, &action, &mut old_int) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::sigaction(libc::SIGTERM, &action, &mut old_term) } < 0 {
+        let error = io::Error::last_os_error();
+        unsafe {
+            libc::sigaction(libc::SIGINT, &old_int, std::ptr::null_mut());
+        }
+        return Err(error);
+    }
+    struct Signals(libc::sigaction, libc::sigaction);
+    impl Drop for Signals {
+        fn drop(&mut self) {
+            unsafe {
+                libc::sigaction(libc::SIGINT, &self.0, std::ptr::null_mut());
+                libc::sigaction(libc::SIGTERM, &self.1, std::ptr::null_mut());
+            }
+        }
+    }
+    let _signals = Signals(old_int, old_term);
+
+    // Spawn NativeBridge / zygote coordinator thread.
+    let monitor_stop = Arc::new(AtomicBool::new(false));
+    let monitor_stop_thread = Arc::clone(&monitor_stop);
+    let monitor_shared = Arc::clone(&shared);
+    let log_path_for_monitor = paths.log.clone();
+    let sock_bytes = process_sock_addr.as_bytes().to_vec();
+    let expect_32bit = Path::new("/system/bin/app_process32").is_file();
+    let monitor_handle = std::thread::Builder::new()
+        .name("flygisk-monitor".into())
+        .spawn(move || {
+            let cfg = MonitorConfig {
+                library64: Path::new(MODULE_DIR).join("system/lib64/libflygisk.so"),
+                library32: Path::new(MODULE_DIR).join("system/lib/libflygisk.so"),
+                entry_args: EntryArgs::new(64, &sock_bytes, debug_log),
+                zygote64_pid,
+                zygote32_pid,
+                expect_32bit,
+            };
+            let log_cb = log_path_for_monitor.clone();
+            let cb_shared = Arc::clone(&monitor_shared);
+            let res = flygisk_ptracer::monitor_init(cfg, monitor_stop_thread, move |ev: InjectionResult| {
+                if let Ok(mut st) = cb_shared.state.lock() {
+                    if ev.abi_bits == 64 {
+                        st.zygote64_pid = Some(ev.pid);
+                        st.zygote64_injected = ev.result.is_ok();
+                    } else if ev.abi_bits == 32 {
+                        st.zygote32_pid = Some(ev.pid);
+                        st.zygote32_injected = ev.result.is_ok();
+                    }
+                }
+                let msg = match ev.result {
+                    Ok(()) => format!("zygote{} active pid={}", ev.abi_bits, ev.pid),
+                    Err(e) => format!("zygote{} failed pid={}: {e}", ev.abi_bits, ev.pid),
+                };
+                let _ = control::append_log(&log_cb, &msg);
+            });
+            if let Err(e) = res {
+                let _ = control::append_log(&log_path_for_monitor, &format!("monitor exited: {e}"));
+            }
+        })?;
+
+    let pid_path = paths.data.join("flygiskd.pid");
+    let mut pid_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&pid_path)?;
+    std::io::Write::write_all(
+        &mut pid_file,
+        format!("{}\n", std::process::id()).as_bytes(),
+    )?;
+    struct PidFile(PathBuf);
+    impl Drop for PidFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _pid_file = PidFile(pid_path);
+
+    let mut polls = [
+        libc::pollfd {
+            fd: control_socket.listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: process_socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: boot_socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    while !STOP.load(Ordering::Relaxed) {
+        let ready = unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, 250) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if polls[0].revents & libc::POLLIN != 0 {
+            match control_socket.listener.accept() {
+                Ok((stream, _)) => {
+                    if let Err(error) = serve_control(&stream, &shared) {
+                        let mut response = WireWriter::new(STATUS_ERR);
+                        response.push_str32(&error.to_string());
+                        let _ = send_frame(stream.as_raw_fd(), &response.into_bytes(), &[]);
+                        let _ = control::append_log(&paths.log, &format!("ctl failed: {error}"));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => {
+                    let _ = control::append_log(&paths.log, &format!("ctl accept error: {error}"));
+                }
+            }
+        }
+        for (idx, sock_fd) in [
+            (1usize, process_socket.as_raw_fd()),
+            (2usize, boot_socket.as_raw_fd()),
+        ] {
+            if polls[idx].revents & libc::POLLIN != 0 {
+                match accept_unix(sock_fd) {
+                    Ok(client_fd) => {
+                        let stream = UnixStream::from(client_fd);
+                        let s = Arc::clone(&shared);
+                        let log_p = paths.log.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("flygisk-ipc".into())
+                            .spawn(move || {
+                                if let Err(err) = serve_process_session(stream, s) {
+                                    let _ = control::append_log(&log_p, &format!("ipc failed: {err}"));
+                                }
+                            });
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => {
+                        let _ = control::append_log(&paths.log, &format!("ipc accept error: {error}"));
+                    }
+                }
+            }
+        }
+    }
+
+    monitor_stop.store(true, Ordering::SeqCst);
+    let _ = monitor_handle.join();
+    control::append_log(&paths.log, "daemon stopped")
+}
+
+pub fn ctl(args: &[String]) -> io::Result<String> {
+    let paths = Paths::default();
+    match UnixStream::connect(&paths.ctl) {
+        Ok(stream) => {
+            if peer_uid(&stream)? != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "control peer is not root",
+                ));
+            }
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+            stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
+            if args.len() > 32 || args.iter().any(|arg| arg.len() > u16::MAX as usize) {
+                return Err(io::Error::other("control request is too large"));
+            }
+            let mut writer = WireWriter::new(OP_CTL_COMMAND);
+            writer.push_u16(args.len() as u16);
+            for arg in args {
+                writer.push_str16(arg);
+            }
+            send_frame(stream.as_raw_fd(), &writer.into_bytes(), &[])?;
+            let (response, raw_fds) = recv_frame(stream.as_raw_fd(), 1024 * 1024)?;
+            let fds: Vec<_> = raw_fds
+                .into_iter()
+                .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+                .collect();
+            if !fds.is_empty() {
+                return Err(io::Error::other("unexpected control descriptors"));
+            }
+            let mut reader = WireReader::new(&response);
+            if reader.read_u8()? != STATUS_OK {
+                return Err(io::Error::other(reader.read_str32()?));
+            }
+            reader.read_str32()
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            if unsafe { libc::geteuid() } != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "offline control requires root",
+                ));
+            }
+            private_dir(&paths.data)?;
+            let _guard = daemon_lock(&paths.data)?;
+            State::load(paths, false)?.command(args)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn peer_credentials_come_from_kernel() {
+        let (one, _two) = UnixStream::pair().unwrap();
+        assert_eq!(peer_uid(&one).unwrap(), unsafe { libc::geteuid() });
+    }
+}

@@ -1,0 +1,6 @@
+id=flygisk
+name=Flygisk
+version=v0.1.0
+versionCode=1
+author=nyx
+description=Rust Zygisk runtime with KowSU/KernelSU WebUI, module mounting, and clean child teardown.

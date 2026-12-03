@@ -3,3 +3,5 @@
 # Flygisk
 
 Created in [T3 Code](https://t3.codes).
+
+See the [Duck Detector audit](docs/duck-detector-audit.md) for the recorded scan and its limits.

@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Flygisk</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+        <rect x="2" y="2" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" />
+        <path d="M7 16V8h10M7 12h7" fill="none" stroke="currentColor" stroke-width="1.75" />
+      </svg>
+      <div>
+        <div class="title">FLYGISK</div>
+        <div class="subtitle" id="header-meta">Rust Zygisk runtime</div>
+      </div>
+    </div>
+    <div class="header-actions">
+      <span class="status-tag" id="daemon-badge">CHECKING</span>
+      <button class="btn" id="btn-refresh" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="Flygisk sections">
+    <button class="tab active" data-tab="runtime" role="tab" aria-selected="true" type="button">Runtime</button>
+    <button class="tab" data-tab="modules" role="tab" aria-selected="false" type="button">Modules</button>
+    <button class="tab" data-tab="apps" role="tab" aria-selected="false" type="button">Apps</button>
+    <button class="tab" data-tab="mounts" role="tab" aria-selected="false" type="button">Mounts</button>
+  </nav>
+
+  <main class="content">
+    <div id="banner" class="banner hidden" role="status"></div>
+
+    <section id="tab-runtime" class="panel">
+      <div class="section-head">
+        <h2>Process targets</h2>
+        <div class="btn-row">
+          <button class="btn" id="btn-reload" type="button">Reload config</button>
+          <button class="btn accent" id="btn-sync-umount" type="button">Sync KSU umount</button>
+        </div>
+      </div>
+      <div class="kv-grid" id="runtime-grid">
+        <div class="kv skeleton-block"><span class="k">Zygote 64</span><span class="v skeleton-line"></span></div>
+        <div class="kv skeleton-block"><span class="k">Zygote 32</span><span class="v skeleton-line"></span></div>
+        <div class="kv skeleton-block"><span class="k">KernelSU</span><span class="v skeleton-line"></span></div>
+        <div class="kv skeleton-block"><span class="k">Metamodule</span><span class="v skeleton-line"></span></div>
+      </div>
+
+      <div class="section-head">
+        <h2>Telemetry</h2>
+      </div>
+      <div class="kv-grid" id="stats-grid">
+        <div class="kv skeleton-block"><span class="k">Apps specialized</span><span class="v skeleton-line"></span></div>
+        <div class="kv skeleton-block"><span class="k">Self-unloaded</span><span class="v skeleton-line"></span></div>
+        <div class="kv skeleton-block"><span class="k">Namespace umounts</span><span class="v skeleton-line"></span></div>
+        <div class="kv skeleton-block"><span class="k">Active Zygisk modules</span><span class="v skeleton-line"></span></div>
+      </div>
+
+      <div class="section-head">
+        <h2>Runtime flags</h2>
+      </div>
+      <div class="list" id="config-list">
+        <div class="row skeleton-row"><span class="skeleton-line"></span></div>
+        <div class="row skeleton-row"><span class="skeleton-line"></span></div>
+      </div>
+    </section>
+
+    <section id="tab-modules" class="panel hidden">
+      <div class="section-head">
+        <h2>Installed modules</h2>
+        <span class="mono muted" id="modules-count">0 modules</span>
+      </div>
+      <div class="list" id="modules-list">
+        <div class="row skeleton-row"><span class="skeleton-line"></span></div>
+        <div class="row skeleton-row"><span class="skeleton-line"></span></div>
+      </div>
+    </section>
+
+    <section id="tab-apps" class="panel hidden">
+      <div class="section-head">
+        <h2>Per-app policy</h2>
+        <span class="mono muted" id="apps-count">0 packages</span>
+      </div>
+      <div class="toolbar">
+        <input id="app-search" class="input" type="search" placeholder="Filter package name" autocomplete="off" />
+        <select id="app-filter" class="select" aria-label="Filter policy">
+          <option value="all">All packages</option>
+          <option value="custom">Custom policy</option>
+          <option value="umount">Umount</option>
+          <option value="stealth_skip">Stealth skip</option>
+          <option value="allow">Allow</option>
+        </select>
+      </div>
+      <div class="list" id="apps-list">
+        <div class="row skeleton-row"><span class="skeleton-line"></span></div>
+        <div class="row skeleton-row"><span class="skeleton-line"></span></div>
+      </div>
+    </section>
+
+    <section id="tab-mounts" class="panel hidden">
+      <div class="section-head">
+        <h2>Active module mounts</h2>
+        <span class="mono muted" id="mounts-count">0 mounts</span>
+      </div>
+      <div class="list" id="mounts-list">
+        <div class="row skeleton-row"><span class="skeleton-line"></span></div>
+      </div>
+
+      <div class="section-head">
+        <h2>Daemon log</h2>
+        <button class="btn" id="btn-refresh-logs" type="button">Reload log</button>
+      </div>
+      <pre class="log-box" id="log-box">Loading log...</pre>
+    </section>
+  </main>
+
+  <script src="./app.js"></script>
+</body>
+</html>

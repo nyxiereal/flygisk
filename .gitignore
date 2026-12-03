@@ -1,0 +1,4 @@
+/target/
+/dist/
+/.zvec-grep/
+Cargo.lock

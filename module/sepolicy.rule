@@ -1,0 +1,5 @@
+allow zygote su unix_stream_socket { connectto read write getattr getopt setopt shutdown }
+allow system_server system_server process execmem
+allow shell shell process execmem
+allow appdomain appdomain process execmem
+allow { system_server shell appdomain } system_lib_file file execmod

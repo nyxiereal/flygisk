@@ -185,6 +185,12 @@ impl State {
                     .map_or_else(|| "null".into(), |v| v.to_string()),
             ),
             (
+                "ksu_manager_uid",
+                self.ksu
+                    .manager_uid()
+                    .map_or_else(|| "null".into(), |v| v.to_string()),
+            ),
+            (
                 "active_metamodule",
                 ksu::active_metamodule().map_or_else(|| "null".into(), |s| json::string(&s)),
             ),

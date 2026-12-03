@@ -90,6 +90,7 @@ struct ChildState {
     nice_name: String,
     app_data_dir: String,
     is_system_server: bool,
+    is_child_zygote: bool,
     flags: u32,
     policy_bits: u32,
     ipc_fd: RawFd,
@@ -708,6 +709,10 @@ unsafe fn on_pre_specialize_in_child() {
             return;
         }
         child.pre_ran = true;
+        if child.is_child_zygote {
+            child.policy_bits = POLICY_SELF_UNLOAD | POLICY_RESTORE_PLT | POLICY_RESTORE_JNI;
+            return;
+        }
         let abi = rt.abi_bits;
         let uid = child.uid;
         let is_srv = child.is_system_server;
@@ -966,7 +971,7 @@ unsafe fn on_post_specialize_in_child() {
     let Some(rt) = rt_mut() else {
         return;
     };
-    let Some(child) = rt.child.take() else {
+    let Some(mut child) = rt.child.take() else {
         return;
     };
 
@@ -974,7 +979,9 @@ unsafe fn on_post_specialize_in_child() {
         libc::close(child.ipc_fd);
     }
 
-    if !child.is_system_server && ((child.flags & PROCESS_ON_DENYLIST) != 0 || child.umounted) {
+    if !child.is_system_server
+        && (child.is_child_zygote || (child.flags & PROCESS_ON_DENYLIST) != 0 || child.umounted)
+    {
         umount::refresh_mntent_tls();
     }
 
@@ -991,7 +998,8 @@ unsafe fn on_post_specialize_in_child() {
     };
 
     let mut remaining_modules = 0usize;
-    for m in child.modules {
+    for mut m in child.modules {
+        zeroize_string(&mut m._id);
         if m.allow_unload || m.module_abi.is_null() {
             if !m.dl_handle.is_null() {
                 dlclose(m.dl_handle);
@@ -1002,18 +1010,40 @@ unsafe fn on_post_specialize_in_child() {
         }
     }
 
-    // Only self-unload when every Flygisk PLT and JNI hook was cleanly restored.
-    if !child.is_system_server
+    let should_unload = !child.is_system_server
         && (child.policy_bits & POLICY_SELF_UNLOAD) != 0
         && plt_restored
         && jni_restored
-        && remaining_modules == 0
-    {
+        && remaining_modules == 0;
+
+    for target in &mut child.umount_targets {
+        zeroize_string(target);
+    }
+    zeroize_string(&mut child.app_data_dir);
+
+    // Only self-unload when every Flygisk PLT and JNI hook was cleanly restored.
+    if should_unload {
+        zeroize_bytes(&mut rt.sock_addr);
+        rt.sock_addr.clear();
         match unload::arm_self_unload() {
             Ok(()) => debug_msg(&format!("armed self-unload for {}", child.nice_name)),
             Err(reason) => debug_msg(&format!("self-unload skipped for {}: {reason}", child.nice_name)),
         }
     }
+    zeroize_string(&mut child.nice_name);
+}
+
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+fn zeroize_string(s: &mut String) {
+    // SAFETY: writing zeroes leaves valid UTF-8 NUL bytes before clearing.
+    unsafe { zeroize_bytes(s.as_bytes_mut()) };
+    s.clear();
 }
 
 unsafe fn restore_zygote_jni_methods(rt: &mut GlobalRuntime, env: *mut JniEnv) -> bool {
@@ -1234,12 +1264,16 @@ unsafe fn prepare_app_child(
             rt.saved_spec_app.as_ref().map(|s| s.arity),
             fork_arity,
         );
+    let is_child_zygote = !app_args.is_null()
+        && !(*app_args).is_child_zygote.is_null()
+        && *(*app_args).is_child_zygote != 0;
     rt.child = Some(ChildState {
         env,
         uid: uid.max(0) as u32,
         nice_name: nice,
         app_data_dir: data_dir,
         is_system_server: false,
+        is_child_zygote,
         flags: 0,
         policy_bits: 0,
         ipc_fd: -1,
@@ -1783,6 +1817,7 @@ pub unsafe extern "C" fn rust_fork_server(
             nice_name: "system_server".to_string(),
             app_data_dir: String::new(),
             is_system_server: true,
+            is_child_zygote: false,
             flags: 0,
             policy_bits: 0,
             ipc_fd: -1,
@@ -1838,5 +1873,17 @@ mod tests {
         assert!(!can_defer_fork(true, None, 18));
         assert!(!can_defer_fork(true, Some(15), 18));
         assert!(!can_defer_fork(true, Some(0), 1));
+    }
+
+    #[test]
+    fn zeroize_wipes_heap_buffer_bytes() {
+        let mut s = String::from("\0flygisk-deadbeef");
+        let ptr = s.as_ptr();
+        let len = s.len();
+        zeroize_string(&mut s);
+        assert!(s.is_empty());
+        // Capacity is retained after clear(), so inspecting the backing allocation verifies zeroing.
+        let backing = unsafe { core::slice::from_raw_parts(ptr, len) };
+        assert!(backing.iter().all(|&b| b == 0));
     }
 }

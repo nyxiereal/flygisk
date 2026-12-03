@@ -7,11 +7,82 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 #[link(name = "dl")]
 unsafe extern "C" {}
+
+pub struct CompanionSlot {
+    executable: Option<PathBuf>,
+    abi: u32,
+    process: Option<Companion>,
+}
+
+impl CompanionSlot {
+    pub fn new(executable: Option<PathBuf>, abi: u32) -> Self {
+        let process = executable
+            .as_deref()
+            .and_then(|exe| Companion::spawn(exe, abi).ok());
+        Self {
+            executable,
+            abi,
+            process,
+        }
+    }
+
+    pub fn is_alive(&mut self) -> io::Result<bool> {
+        match self.process.as_mut() {
+            Some(c) => {
+                let alive = c.is_alive()?;
+                if !alive {
+                    self.process = None;
+                }
+                Ok(alive)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Connects to the companion process, automatically respawning it once if it crashed or exited.
+    pub fn connect_or_respawn(&mut self, module: &str) -> io::Result<(UnixStream, bool)> {
+        let mut respawned = false;
+        let need_spawn = match self.process.as_mut() {
+            Some(c) => !c.is_alive().unwrap_or(false),
+            None => true,
+        };
+        if need_spawn {
+            let exe = self
+                .executable
+                .as_deref()
+                .ok_or_else(|| io::Error::other("companion ABI unavailable"))?;
+            self.process = Some(Companion::spawn(exe, self.abi)?);
+            respawned = true;
+        }
+        let first_try = self
+            .process
+            .as_mut()
+            .ok_or_else(|| io::Error::other("companion ABI unavailable"))?
+            .connect(module, self.abi);
+        match first_try {
+            Ok(stream) => Ok((stream, respawned)),
+            Err(_) if !respawned => {
+                let exe = self
+                    .executable
+                    .as_deref()
+                    .ok_or_else(|| io::Error::other("companion ABI unavailable"))?;
+                self.process = Some(Companion::spawn(exe, self.abi)?);
+                let stream = self
+                    .process
+                    .as_mut()
+                    .unwrap()
+                    .connect(module, self.abi)?;
+                Ok((stream, true))
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
 
 pub struct Companion {
     child: Child,
@@ -178,5 +249,17 @@ pub fn run(abi: u32) -> io::Result<()> {
                 }
                 drop(client);
             })?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn companion_slot_reports_dead_when_executable_missing() {
+        let mut slot = CompanionSlot::new(None, 64);
+        assert!(!slot.is_alive().unwrap());
+        assert!(slot.connect_or_respawn("nonexistent").is_err());
     }
 }

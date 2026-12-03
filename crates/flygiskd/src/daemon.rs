@@ -1,9 +1,12 @@
-use crate::companion::Companion;
+use crate::companion::CompanionSlot;
 use crate::control::{self, Paths, State};
 use crate::modules;
 use flygisk_abi::config::{AppPolicy, MODULE_DIR};
 use flygisk_abi::ipc::*;
-use flygisk_abi::zygisk::{PROCESS_GRANTED_ROOT, PROCESS_ON_DENYLIST};
+use flygisk_abi::zygisk::{
+    PROCESS_GRANTED_ROOT, PROCESS_IS_FIRST_STARTED, PROCESS_IS_MANAGER, PROCESS_ON_DENYLIST,
+    PROCESS_ROOT_IS_KSU,
+};
 use flygisk_abi::EntryArgs;
 use flygisk_ptracer::{InjectionResult, MonitorConfig};
 use std::collections::BTreeSet;
@@ -101,9 +104,10 @@ impl Drop for BoundSocket {
 
 struct Shared {
     state: Mutex<State>,
-    companion64: Mutex<Option<Companion>>,
-    companion32: Mutex<Option<Companion>>,
+    companion64: Mutex<CompanionSlot>,
+    companion32: Mutex<CompanionSlot>,
     registered_umounts: Mutex<BTreeSet<String>>,
+    first_process_started: AtomicBool,
     process_sock_addr: String,
     zygote64_pid: Arc<AtomicU32>,
     zygote32_pid: Arc<AtomicU32>,
@@ -178,16 +182,8 @@ fn dispatch_control(shared: &Shared, reader: &mut WireReader<'_>) -> io::Result<
     for _ in 0..count {
         args.push(reader.read_str16()?);
     }
-    let companion64 = lock(&shared.companion64)?
-        .as_mut()
-        .map(Companion::is_alive)
-        .transpose()?
-        .unwrap_or(false);
-    let companion32 = lock(&shared.companion32)?
-        .as_mut()
-        .map(Companion::is_alive)
-        .transpose()?
-        .unwrap_or(false);
+    let companion64 = lock(&shared.companion64)?.is_alive()?;
+    let companion32 = lock(&shared.companion32)?.is_alive()?;
     let mut state = lock(&shared.state)?;
     state.companion64 = companion64;
     state.companion32 = companion32;
@@ -312,16 +308,35 @@ fn serve_process_session(stream: UnixStream, shared: Arc<Shared>) -> io::Result<
                 let (flags, mut policy_bits, mod_list, want_umount, ksu_umount) = {
                     let state = lock(&shared.state)?;
                     let (granted_root, ksu_umount) = state.ksu.query_uid_flags(uid);
+                    let is_manager = !is_system_server && state.ksu.manager_uid() == Some(uid);
                     let app_policy = state.config.app_policy(&pkg);
 
                     let mut flags = 0u32;
-                    if granted_root {
-                        flags |= PROCESS_GRANTED_ROOT;
+                    if state.ksu.ksu_version().is_some() {
+                        flags |= PROCESS_ROOT_IS_KSU;
                     }
-                    let on_denylist = match app_policy {
-                        AppPolicy::Allow => false,
-                        AppPolicy::Umount | AppPolicy::StealthSkip => true,
-                        AppPolicy::Auto => ksu_umount && !granted_root && !is_system_server && uid >= 10000,
+                    if !is_system_server
+                        && shared
+                            .first_process_started
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        flags |= PROCESS_IS_FIRST_STARTED;
+                    }
+                    let on_denylist = if is_manager {
+                        flags |= PROCESS_IS_MANAGER;
+                        matches!(app_policy, AppPolicy::Umount | AppPolicy::StealthSkip)
+                    } else {
+                        if granted_root {
+                            flags |= PROCESS_GRANTED_ROOT;
+                        }
+                        match app_policy {
+                            AppPolicy::Allow => false,
+                            AppPolicy::Umount | AppPolicy::StealthSkip => true,
+                            AppPolicy::Auto => {
+                                ksu_umount && !granted_root && !is_system_server && uid >= 10000
+                            }
+                        }
                     };
                     if on_denylist {
                         flags |= PROCESS_ON_DENYLIST;
@@ -450,13 +465,18 @@ fn serve_process_session(stream: UnixStream, shared: Arc<Shared>) -> io::Result<
                             continue;
                         }
                     })?;
-                    companion
-                        .as_mut()
-                        .ok_or_else(|| io::Error::other("companion ABI unavailable"))
-                        .and_then(|c| c.connect(id, abi))
+                    companion.connect_or_respawn(id)
                 };
                 match res {
-                    Ok(client) => {
+                    Ok((client, respawned)) => {
+                        if respawned {
+                            if let Ok(state) = lock(&shared.state) {
+                                let _ = control::append_log(
+                                    &state.paths.log,
+                                    &format!("companion{abi} respawned"),
+                                );
+                            }
+                        }
                         send_frame(stream.as_raw_fd(), &[STATUS_OK], &[client.as_raw_fd()])?;
                     }
                     Err(_) => {
@@ -560,21 +580,19 @@ pub fn run() -> io::Result<()> {
         }
     }
     let exe = std::env::current_exe()?;
-    let companion64 = if usize::BITS == 64 {
-        Companion::spawn(&exe, 64).ok()
-    } else {
-        None
-    };
+    let exe64 = (usize::BITS == 64).then_some(exe.clone());
     let cp32 = Path::new(MODULE_DIR).join("bin/flygisk-cp32");
-    let companion32 = if usize::BITS == 32 {
-        Companion::spawn(&exe, 32).ok()
+    let exe32 = if usize::BITS == 32 {
+        Some(exe)
     } else if cp32.is_file() {
-        Companion::spawn(&cp32, 32).ok()
+        Some(cp32)
     } else {
         None
     };
-    state.companion64 = companion64.is_some();
-    state.companion32 = companion32.is_some();
+    let mut companion64 = CompanionSlot::new(exe64, 64);
+    let mut companion32 = CompanionSlot::new(exe32, 32);
+    state.companion64 = companion64.is_alive().unwrap_or(false);
+    state.companion32 = companion32.is_alive().unwrap_or(false);
     let debug_log = state.config.debug_log;
     control::append_log(
         &paths.log,
@@ -592,6 +610,7 @@ pub fn run() -> io::Result<()> {
         companion64: Mutex::new(companion64),
         companion32: Mutex::new(companion32),
         registered_umounts: Mutex::new(BTreeSet::new()),
+        first_process_started: AtomicBool::new(false),
         process_sock_addr: process_sock_addr.clone(),
         zygote64_pid: Arc::clone(&zygote64_pid),
         zygote32_pid: Arc::clone(&zygote32_pid),

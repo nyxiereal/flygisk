@@ -8,6 +8,7 @@ use libc::{
 };
 #[cfg(target_arch = "arm")]
 use libc::c_int;
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[repr(C)]
@@ -21,8 +22,11 @@ pub struct UnloadCtx {
     pub tramp_ctx: usize,
 }
 
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 static SAVED_SELF_HANDLE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 static SAVED_DLCLOSE_FN: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 static SAVED_MUNMAP_FN: AtomicUsize = AtomicUsize::new(0);
 
 #[no_mangle]

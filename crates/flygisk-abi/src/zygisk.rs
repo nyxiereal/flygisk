@@ -8,6 +8,11 @@ pub const ZYGISK_API_VERSION_5: c_long = 5;
 
 pub const PROCESS_GRANTED_ROOT: u32 = 1 << 0;
 pub const PROCESS_ON_DENYLIST: u32 = 1 << 1;
+pub const PROCESS_IS_MANAGER: u32 = 1 << 27;
+pub const PROCESS_ROOT_IS_APATCH: u32 = 1 << 28;
+pub const PROCESS_ROOT_IS_KSU: u32 = 1 << 29;
+pub const PROCESS_ROOT_IS_MAGISK: u32 = 1 << 30;
+pub const PROCESS_IS_FIRST_STARTED: u32 = 1 << 31;
 
 pub const OPT_FORCE_DENYLIST_UNMOUNT: c_int = 0;
 pub const OPT_DLCLOSE_MODULE_LIBRARY: c_int = 1;
@@ -120,5 +125,8 @@ mod tests {
         assert_eq!(offset_of!(ApiTable, register_module), ptr);
         assert_eq!(offset_of!(ApiTable, set_option), 7 * ptr);
         assert_eq!(offset_of!(ApiTable, get_flags), 9 * ptr);
+        assert_eq!(PROCESS_IS_MANAGER, 1 << 27);
+        assert_eq!(PROCESS_ROOT_IS_KSU, 1 << 29);
+        assert_eq!(PROCESS_IS_FIRST_STARTED, 1 << 31);
     }
 }

@@ -11,6 +11,7 @@ const REPORT_EVENT: u32 = 0x4000_4b03;
 const GET_ALLOW_LIST: u32 = 0xc000_4b06;
 const UID_GRANTED_ROOT: u32 = 0xc000_4b08;
 const UID_SHOULD_UMOUNT: u32 = 0xc000_4b09;
+const GET_MANAGER_UID: u32 = 0x8000_4b0a;
 const ADD_TRY_UMOUNT: u32 = 0x4000_4b12;
 
 #[repr(C)]
@@ -35,6 +36,11 @@ struct AllowList {
     count: u32,
     allow: u8,
     padding: [u8; 3],
+}
+
+#[repr(C)]
+struct ManagerUid {
+    uid: u32,
 }
 
 #[repr(C, align(8))]
@@ -116,6 +122,13 @@ impl KsuState {
 
     pub fn profiles(&self) -> &[AppProfile] {
         &self.profiles
+    }
+
+    pub fn manager_uid(&self) -> Option<u32> {
+        let fd = self.driver.as_ref()?;
+        let mut cmd = ManagerUid { uid: 0 };
+        ioctl(fd, GET_MANAGER_UID, &mut cmd).ok()?;
+        (cmd.uid >= 10000).then_some(cmd.uid)
     }
 
     pub fn query_uid_flags(&self, uid: u32) -> (bool, bool) {
@@ -411,7 +424,9 @@ mod tests {
     #[test]
     fn ioctl_layout_has_zero_size_field() {
         assert_eq!((GET_INFO >> 16) & 0x3fff, 0);
+        assert_eq!((GET_MANAGER_UID >> 16) & 0x3fff, 0);
         assert_eq!(std::mem::size_of::<UidQuery>(), 8);
+        assert_eq!(std::mem::size_of::<ManagerUid>(), 4);
         assert_eq!(std::mem::size_of::<TryUmount>(), 16);
         assert_eq!(std::mem::size_of::<AllowList>(), 520);
     }

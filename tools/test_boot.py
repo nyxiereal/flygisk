@@ -71,6 +71,19 @@ fg_resetprop ro.dalvik.vm.native.bridge 0
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls.read_text(), "ro.dalvik.vm.native.bridge 0\n")
 
+    def test_installer_rejects_unsupported_android_before_installing_files(self):
+        for api, message in [("29", "requires Android 11"),
+                             ("invalid", "Cannot determine"),
+                             ("30", "Install Flygisk through")]:
+            with self.subTest(api=api):
+                env = dict(self.env, API=api, ARCH="arm64", KSU="false", APATCH="false",
+                           APATCH_VER_CODE="", MAGISK_VER_CODE="",
+                           TEST_CUSTOMIZE=str(self.module / "customize.sh"))
+                result = subprocess.run(["sh", "-c", 'abort() { echo "$*"; exit 1; }\n. "$TEST_CUSTOMIZE"'],
+                                        env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(message, result.stdout)
+
     def test_service_safe_disables_after_ready_daemon_dies_without_restarting_it(self):
         self.executable(self.module / "bin/flygiskd", '''#!/bin/sh
 printf '%s\n' "$*" >> "$CALLS"
@@ -118,6 +131,56 @@ esac
         self.assertEqual(calls.count("daemon"), 3)
         self.assertEqual(calls.count("boot attempt"), 4)
         self.assertIn("boot fail startup_retry_limit", calls)
+
+    def test_service_retries_a_transient_status_failure_while_the_daemon_is_alive(self):
+        with (self.module / "common.sh").open("a") as script:
+            script.write('\nfg_daemon_alive() { return 0; }\n')
+        self.executable(self.module / "bin/flygiskd", '''#!/bin/sh
+printf '%s\n' "$*" >> "$CALLS"
+case "$*" in
+    'boot check')
+        count=$(cat "$FIXTURE/checks" 2>/dev/null) || count=0
+        echo $((count + 1)) > "$FIXTURE/checks"
+        [ "$count" -lt 2 ] ;;
+    'ctl status')
+        if [ ! -f "$FIXTURE/status-seen" ]; then
+            : > "$FIXTURE/status-seen"
+            exit 75
+        fi
+        echo '{"daemon_running":true}' ;;
+    'boot original-bridge') echo 0 ;;
+    'boot ready'|'boot complete') exit 0 ;;
+    *) exit 30 ;;
+esac
+''')
+        result = subprocess.run(["sh", str(self.module / "service.sh")], env=self.env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        calls = self.calls.read_text().splitlines()
+        self.assertEqual(calls.count("ctl status"), 2)
+        self.assertIn("boot ready", calls)
+        self.assertFalse(any(call.startswith("boot fail ") for call in calls))
+
+    def test_service_bounds_retries_and_distinguishes_an_unresponsive_daemon(self):
+        with (self.module / "common.sh").open("a") as script:
+            script.write('\nfg_daemon_alive() { return 0; }\n')
+        self.executable(self.module / "bin/flygiskd", '''#!/bin/sh
+printf '%s\n' "$*" >> "$CALLS"
+case "$*" in
+    'ctl status') exit 75 ;;
+    'boot original-bridge') echo 0 ;;
+    'boot check'|'boot fail daemon_unresponsive_reboot_required') exit 0 ;;
+    *) exit 30 ;;
+esac
+''')
+        result = subprocess.run(["sh", str(self.module / "service.sh")], env=self.env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        calls = self.calls.read_text().splitlines()
+        self.assertEqual(calls.count("ctl status"), 3)
+        self.assertIn("boot fail daemon_unresponsive_reboot_required", calls)
+        self.assertNotIn("boot fail daemon_lost_reboot_required", calls)
+        self.assertNotIn("daemon", calls)
 
 
 if __name__ == "__main__":

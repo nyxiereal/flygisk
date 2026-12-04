@@ -77,7 +77,7 @@ For every API in the ABI of the launched target process, expect:
   should identify the same live companion process.
 - `jni_missing` with `available:true`, `all_null:true`, and `exception:false`.
 - `jni_owned` with `available:true`, `original_match:true`, `restored:true`,
-  `value:47`, and `pass:true`, followed by `jni_cleanup` with
+  `replacement_value:83`, `value:47`, and `pass:true`, followed by `jni_cleanup` with
   `unregistered:true`. An unavailable record describes a skipped or failed
   success-path test and does not establish JNI hook support.
 - `plt` with `available:true`, `commit:true`, `changed:true`, `excluded:true`,
@@ -114,8 +114,8 @@ The JNI method belongs to `NativeProbe`, an embedded class loaded by a private
 `InMemoryDexClassLoader`. It is separate from the Xposed verifier's `Probe`.
 The hook runs inside that class's native `check()` frame, following the JNI
 [FindClass loader rule](https://docs.oracle.com/javase/8/docs/technotes/guides/jni/spec/functions.html).
-Both implementations return 47. The original implementation is restored
-immediately after the hook API returns, and both owned native bindings are
+The replacement returns 83 and is invoked before restoration. The restored
+original then returns 47, and both owned native bindings are
 unregistered before the fixture requests unloading. No existing app or system
 native method is replaced.
 

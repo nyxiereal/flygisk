@@ -78,9 +78,16 @@ fn under(path: &str, prefix: &str) -> bool {
 }
 
 pub fn is_module_mount(mount: &MountInfo) -> bool {
-    let named = ["KSU", "APatch", "magisk", "flygisk", "magic_mount", "worker"]
-        .iter()
-        .any(|name| mount.source.eq_ignore_ascii_case(name));
+    let named = [
+        "KSU",
+        "APatch",
+        "magisk",
+        "flygisk",
+        "magic_mount",
+        "worker",
+    ]
+    .iter()
+    .any(|name| mount.source.eq_ignore_ascii_case(name));
     let module_root = under(&mount.root, "/adb/modules") || under(&mount.root, "/data/adb");
     let overlay = mount.fs_type == "overlay"
         && mount.super_options.split(',').any(|part| {
@@ -117,7 +124,7 @@ pub fn unmount_module_mounts() -> io::Result<usize> {
         return Err(io::Error::last_os_error());
     }
     let root = c"/";
-    let _ = unsafe {
+    if unsafe {
         libc::mount(
             std::ptr::null(),
             root.as_ptr(),
@@ -125,7 +132,10 @@ pub fn unmount_module_mounts() -> io::Result<usize> {
             libc::MS_SLAVE | libc::MS_REC,
             std::ptr::null(),
         )
-    };
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
     mounts.sort_by(|a, b| {
         b.mount_point
             .len()

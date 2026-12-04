@@ -3,7 +3,7 @@
 use flygisk_native_common::{invalid, read_bounded};
 use flygisk_plt::{
     elf::ElfFile,
-    maps::{self_maps, Mapping},
+    maps::{mapping_address, self_maps, Mapping},
 };
 use libc::{c_char, c_int, c_void, dl_phdr_info, size_t};
 use std::{
@@ -28,7 +28,7 @@ pub unsafe fn text(pointer: *const c_char) -> io::Result<CString> {
     if pointer.is_null() {
         return Err(invalid("null native string"));
     }
-    let address = pointer as usize;
+    let address = mapping_address(pointer as usize);
     let maps = self_maps()?;
     let map = maps
         .iter()

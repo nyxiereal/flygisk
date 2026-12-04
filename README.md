@@ -6,11 +6,17 @@ Created in [T3 Code](https://t3.codes).
 
 Flygisk is a Rust Zygisk runtime packaged as a KernelSU module. Its built-in WebUI manages runtime settings, Zygisk modules, per-app policies, and mount diagnostics.
 
-Zygisk APIs 1 through 5 are supported on ARM64 and ARM32. Root policy discovery
+Flygisk requires Android 11 or newer. Zygisk APIs 1 through 5 are supported on
+ARM64 and ARM32. Root policy discovery
 supports KernelSU, APatch, and Magisk. Disable Magisk's built-in Zygisk before
 installing Flygisk. The installer uses the ARM daemon on ARM-only devices.
 See [runtime validation](docs/runtime-validation.md) for the Redmi results and
 the platforms that still need hardware testing.
+
+Scalar and object-handle changes in pre-specialization callbacks require a
+supported app deferral or direct-specialization path. System-server and fallback
+fork callbacks reject these changes with a diagnostic. State-dependent module
+APIs belong to Zygote's initializing thread. See the [runtime limits](crates/flygisk-zygisk/README.md).
 
 Native API v4 is available through automatic init attachment for services
 declared in `zn_modules.txt` and the root-only `native-run` launcher for

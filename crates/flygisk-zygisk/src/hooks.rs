@@ -22,9 +22,10 @@ use libc::{
     c_char, c_int, c_void, dev_t, dlclose, dlsym, ino_t, pid_t, CLONE_NEWNS, RTLD_DEFAULT,
     RTLD_LOCAL, RTLD_NOW,
 };
+use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 
 const ANDROID_DLEXT_USE_LIBRARY_FD: u64 = 0x10;
@@ -50,8 +51,7 @@ type StartRegFn = unsafe extern "C" fn(*mut JniEnv) -> c_int;
 type ForkFn = unsafe extern "C" fn() -> pid_t;
 type ForkCommonFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> pid_t;
 type UnshareFn = unsafe extern "C" fn(c_int) -> c_int;
-type SelinuxSetContextFn =
-    unsafe extern "C" fn(u32, c_int, *const c_char, *const c_char) -> c_int;
+type SelinuxSetContextFn = unsafe extern "C" fn(u32, c_int, *const c_char, *const c_char) -> c_int;
 type SpecApp15Fn = unsafe extern "C" fn(
     *mut JniEnv, JClass, JInt, JInt, JIntArray, JInt, JObjectArray, JInt,
     JString, JString, JBoolean, JString, JString, JBoolean,
@@ -104,6 +104,8 @@ struct ChildState {
     pre_ran: bool,
     can_defer_specialize: bool,
     deferred_specialize: bool,
+    arguments_forwarded: bool,
+    mutation_rejected: bool,
     app_args: *mut AppSpecializeArgs,
     server_args: *mut ServerSpecializeArgs,
 }
@@ -121,35 +123,98 @@ struct GlobalRuntime {
     saved_fork_app: Option<SavedZygoteMethod>,
     saved_spec_app: Option<SavedZygoteMethod>,
     saved_fork_server: Option<SavedZygoteMethod>,
+    unsupported_registration: bool,
     in_fork_specialize: bool,
     child: Option<ChildState>,
 }
 
-static INITIALIZED: AtomicBool = AtomicBool::new(false);
-static mut RUNTIME: Option<GlobalRuntime> = None;
-static mut TEMP_JNI_VTABLE: [*const c_void; JNI_VTABLE_LEN] = [core::ptr::null(); JNI_VTABLE_LEN];
+const INIT_EMPTY: u8 = 0;
+const INIT_INSTALLING: u8 = 1;
+const INIT_READY: u8 = 2;
+const INIT_ROLLBACK_FAILED: u8 = 3;
+static INIT_STATE: AtomicU8 = AtomicU8::new(INIT_EMPTY);
 
-fn rt_mut() -> Option<&'static mut GlobalRuntime> {
-    unsafe { (*core::ptr::addr_of_mut!(RUNTIME)).as_mut() }
+thread_local! {
+    // Only the initializing Zygote thread and its forked copy own runtime state.
+    // A raw allocation avoids a TLS destructor pointing into a self-unloaded library.
+    static RUNTIME: RefCell<*mut GlobalRuntime> = const { RefCell::new(core::ptr::null_mut()) };
+}
+
+// Borrow only for local state access. Release before ART, module, loader or fork calls.
+fn with_runtime<T>(f: impl FnOnce(&mut GlobalRuntime) -> T) -> Option<T> {
+    RUNTIME.with(|slot| {
+        let pointer = slot.try_borrow_mut().ok()?;
+        // The TLS owner alone accesses this allocation, under this non-escaping borrow.
+        unsafe { (*pointer).as_mut().map(f) }
+    })
+}
+
+fn replace_runtime(runtime: Option<GlobalRuntime>) {
+    let pointer = runtime.map_or(core::ptr::null_mut(), |rt| Box::into_raw(Box::new(rt)));
+    let old = RUNTIME.with(|slot| slot.replace(pointer));
+    if !old.is_null() {
+        unsafe {
+            drop(Box::from_raw(old));
+        }
+    }
+}
+
+fn with_child<T>(f: impl FnOnce(&mut ChildState) -> T) -> Option<T> {
+    with_runtime(|rt| rt.child.as_mut().map(f)).flatten()
+}
+
+fn initialize(
+    state: &AtomicU8,
+    install: impl FnOnce() -> Result<(), c_int>,
+    rollback: impl FnOnce() -> bool,
+) -> c_int {
+    match state.compare_exchange(
+        INIT_EMPTY,
+        INIT_INSTALLING,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    ) {
+        Ok(_) => {}
+        Err(INIT_READY) => return 0,
+        Err(INIT_ROLLBACK_FAILED) => return -libc::EIO,
+        Err(_) => return -libc::EBUSY,
+    }
+    match install() {
+        Ok(()) => {
+            state.store(INIT_READY, Ordering::SeqCst);
+            0
+        }
+        Err(error) => {
+            if rollback() {
+                state.store(INIT_EMPTY, Ordering::SeqCst);
+                -error
+            } else {
+                state.store(INIT_ROLLBACK_FAILED, Ordering::SeqCst);
+                -libc::EIO
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn supported_android_api(api: c_int) -> bool {
+    api >= 30
 }
 
 fn debug_msg(msg: &str) {
-    let enabled = rt_mut().map(|r| r.debug_log).unwrap_or(false);
+    let enabled = with_runtime(|r| r.debug_log).unwrap_or(false);
     if !enabled {
         return;
     }
+    log_msg(msg);
+}
+
+fn log_msg(msg: &str) {
     unsafe {
-        static mut LOG_FN: Option<
-            unsafe extern "C" fn(c_int, *const c_char, *const c_char, ...) -> c_int,
-        > = None;
-        let log_slot = core::ptr::addr_of_mut!(LOG_FN);
-        if (*log_slot).is_none() {
-            let p = dlsym(RTLD_DEFAULT, b"__android_log_print\0".as_ptr() as *const _);
-            if !p.is_null() {
-                *log_slot = Some(core::mem::transmute(p));
-            }
-        }
-        if let Some(f) = *log_slot {
+        let p = dlsym(RTLD_DEFAULT, b"__android_log_print\0".as_ptr() as *const _);
+        if !p.is_null() {
+            let f: unsafe extern "C" fn(c_int, *const c_char, *const c_char, ...) -> c_int =
+                core::mem::transmute(p);
             if let Ok(cmsg) = CString::new(msg) {
                 let tag = b"Flygisk\0".as_ptr() as *const c_char;
                 let fmt = b"%s\0".as_ptr() as *const c_char;
@@ -166,86 +231,126 @@ pub unsafe fn init_in_zygote(
     debug_log: bool,
     send_hello: bool,
 ) -> c_int {
-    if INITIALIZED.swap(true, Ordering::SeqCst) {
-        return 0;
-    }
-
-    RUNTIME = Some(GlobalRuntime {
-        abi_bits: abi_bits as u8,
-        debug_log,
-        sock_addr: sock_addr.to_vec(),
-        orig_start_reg: None,
-        orig_register_natives: None,
-        orig_fork: None,
-        orig_fork_common: None,
-        orig_unshare: None,
-        orig_selinux_setcontext: None,
-        saved_fork_app: None,
-        saved_spec_app: None,
-        saved_fork_server: None,
-        in_fork_specialize: false,
-        child: None,
-    });
-
-    debug_msg("init_in_zygote starting");
-
-    let Some(rt) = rt_mut() else {
-        return -libc::EFAULT;
-    };
-
-    // Install PLT hooks on libandroid_runtime.so.
-    match hook::install_internal_hook(
-        LIBANDROID_RUNTIME_SUFFIX,
-        START_REG_SYM,
-        hook_start_reg as *mut c_void,
-    ) {
-        Ok(Some(orig)) => rt.orig_start_reg = Some(core::mem::transmute(orig)),
-        _ => {
-            debug_msg("failed to PLT-hook AndroidRuntime::startReg");
-            return -libc::ENOENT;
+    #[cfg(target_os = "android")]
+    {
+        extern "C" {
+            fn android_get_device_api_level() -> c_int;
+        }
+        if !supported_android_api(android_get_device_api_level()) {
+            log_msg("runtime requires Android 11 or later; no hooks installed");
+            return -libc::ENOTSUP;
         }
     }
 
-    if let Ok(Some(orig)) = hook::install_internal_hook(
-        LIBANDROID_RUNTIME_SUFFIX,
-        "fork",
-        hook_fork as *mut c_void,
-    ) {
-        rt.orig_fork = Some(core::mem::transmute(orig));
-    } else {
-        debug_msg("failed to PLT-hook fork in libandroid_runtime.so");
-        return -libc::ENOENT;
+    if INIT_STATE.load(Ordering::SeqCst) == INIT_READY {
+        return if with_runtime(|_| ()).is_some() {
+            0
+        } else {
+            -libc::EPERM
+        };
     }
+    let result = initialize(
+        &INIT_STATE,
+        || {
+            replace_runtime(Some(GlobalRuntime {
+                abi_bits: abi_bits as u8,
+                debug_log,
+                sock_addr: sock_addr.to_vec(),
+                orig_start_reg: None,
+                orig_register_natives: None,
+                orig_fork: None,
+                orig_fork_common: None,
+                orig_unshare: None,
+                orig_selinux_setcontext: None,
+                saved_fork_app: None,
+                saved_spec_app: None,
+                saved_fork_server: None,
+                unsupported_registration: false,
+                in_fork_specialize: false,
+                child: None,
+            }));
 
-    if let Ok(Some(orig)) = hook::install_internal_hook_prefix(
-        LIBANDROID_RUNTIME_SUFFIX,
-        FORK_COMMON_SYM_PREFIX,
-        hook_fork_common as *mut c_void,
-    ) {
-        rt.orig_fork_common = Some(core::mem::transmute(orig));
-    }
+            debug_msg("init_in_zygote starting");
 
-    if let Ok(Some(orig)) = hook::install_internal_hook(
-        LIBANDROID_RUNTIME_SUFFIX,
-        "unshare",
-        hook_unshare as *mut c_void,
-    ) {
-        rt.orig_unshare = Some(core::mem::transmute(orig));
-    }
+            // Install PLT hooks on libandroid_runtime.so.
+            match hook::install_internal_hook(
+                LIBANDROID_RUNTIME_SUFFIX,
+                START_REG_SYM,
+                hook_start_reg as *mut c_void,
+            ) {
+                Ok(Some(orig)) => {
+                    with_runtime(|rt| rt.orig_start_reg = Some(core::mem::transmute(orig)));
+                }
+                _ => {
+                    debug_msg("failed to PLT-hook AndroidRuntime::startReg");
+                    return Err(libc::ENOENT);
+                }
+            }
 
-    if let Ok(Some(orig)) = hook::install_internal_hook(
-        LIBANDROID_RUNTIME_SUFFIX,
-        "selinux_android_setcontext",
-        hook_selinux_setcontext as *mut c_void,
-    ) {
-        rt.orig_selinux_setcontext = Some(core::mem::transmute(orig));
+            if let Ok(Some(orig)) = hook::install_internal_hook(
+                LIBANDROID_RUNTIME_SUFFIX,
+                "fork",
+                hook_fork as *mut c_void,
+            ) {
+                with_runtime(|rt| rt.orig_fork = Some(core::mem::transmute(orig)));
+            } else {
+                debug_msg("failed to PLT-hook fork in libandroid_runtime.so");
+                return Err(libc::ENOENT);
+            }
+
+            if let Some(orig) = hook::install_internal_hook_prefix(
+                LIBANDROID_RUNTIME_SUFFIX,
+                FORK_COMMON_SYM_PREFIX,
+                hook_fork_common as *mut c_void,
+            )
+            .map_err(|_| libc::EIO)?
+            {
+                with_runtime(|rt| rt.orig_fork_common = Some(core::mem::transmute(orig)));
+            }
+
+            if let Some(orig) = hook::install_internal_hook(
+                LIBANDROID_RUNTIME_SUFFIX,
+                "unshare",
+                hook_unshare as *mut c_void,
+            )
+            .map_err(|_| libc::EIO)?
+            {
+                with_runtime(|rt| rt.orig_unshare = Some(core::mem::transmute(orig)));
+            }
+
+            if let Some(orig) = hook::install_internal_hook(
+                LIBANDROID_RUNTIME_SUFFIX,
+                "selinux_android_setcontext",
+                hook_selinux_setcontext as *mut c_void,
+            )
+            .map_err(|_| libc::EIO)?
+            {
+                with_runtime(|rt| rt.orig_selinux_setcontext = Some(core::mem::transmute(orig)));
+            }
+            Ok(())
+        },
+        || {
+            if hook::restore_all_internal_hooks() {
+                replace_runtime(None);
+                true
+            } else {
+                log_msg("runtime initialization rollback failed; retry disabled");
+                false
+            }
+        },
+    );
+    if result != 0 {
+        return result;
     }
+    let Some((sock_addr, abi_bits)) = with_runtime(|rt| (rt.sock_addr.clone(), rt.abi_bits)) else {
+        return -libc::EPERM;
+    };
 
     // Notify flygiskd if not already sent by the NativeBridge constructor.
     if send_hello {
-        if let Ok(fd) = connect_unix(&rt.sock_addr) {
+        if let Ok(fd) = connect_unix(&sock_addr) {
             let mut w = WireWriter::new(OP_HELLO_ZYGOTE);
-            w.push_u8(rt.abi_bits);
+            w.push_u8(abi_bits);
             w.push_i32(libc::getpid());
             let _ = send_frame(fd, &w.into_bytes(), &[]);
             let _ = recv_frame(fd, 256);
@@ -258,19 +363,20 @@ pub unsafe fn init_in_zygote(
 }
 
 unsafe extern "C" fn hook_start_reg(env: *mut JniEnv) -> c_int {
-    let Some(rt) = rt_mut() else {
-        return -1;
-    };
-    let Some(orig_start_reg) = rt.orig_start_reg else {
+    let Some(orig_start_reg) = with_runtime(|rt| rt.orig_start_reg).flatten() else {
         return -1;
     };
 
     let mut orig_vtable: *const *const c_void = core::ptr::null();
+    let mut temp_vtable = [core::ptr::null(); JNI_VTABLE_LEN];
     if !env.is_null() && !(*env).is_null() {
         orig_vtable = *env;
-        let vtable_ptr = core::ptr::addr_of_mut!(TEMP_JNI_VTABLE) as *mut *const c_void;
+        let vtable_ptr = temp_vtable.as_mut_ptr();
         core::ptr::copy_nonoverlapping(orig_vtable, vtable_ptr, JNI_VTABLE_LEN);
-        rt.orig_register_natives = Some(core::mem::transmute(*vtable_ptr.add(JNI_REGISTER_NATIVES)));
+        with_runtime(|rt| {
+            rt.orig_register_natives =
+                Some(core::mem::transmute(*vtable_ptr.add(JNI_REGISTER_NATIVES)))
+        });
         *vtable_ptr.add(JNI_REGISTER_NATIVES) = hook_register_natives as *const c_void;
         *env = vtable_ptr as *const *const c_void;
     }
@@ -283,8 +389,17 @@ unsafe extern "C" fn hook_start_reg(env: *mut JniEnv) -> c_int {
     }
     hook::restore_internal_slot_by_orig(orig_start_reg as *mut c_void);
 
+    let Some((sock_addr, abi_bits, ready)) =
+        with_runtime(|rt| (rt.sock_addr.clone(), rt.abi_bits, registration_ready(rt)))
+    else {
+        return rc;
+    };
+    if rc != 0 || !ready {
+        log_msg("unsupported or incomplete Zygote JNI registration; runtime is not ready");
+        return rc;
+    }
     // Notify daemon that Zygote JNI methods were hooked.
-    if let Ok(fd) = connect_unix(&rt.sock_addr) {
+    if let Ok(fd) = connect_unix(&sock_addr) {
         let mut w = WireWriter::new(OP_REPORT_EVENT);
         w.push_u8(EVENT_ZYGOTE_HOOKED);
         w.push_u32(0);
@@ -292,7 +407,7 @@ unsafe extern "C" fn hook_start_reg(env: *mut JniEnv) -> c_int {
         w.push_u16(0);
         w.push_u8(0);
         w.push_u8(0);
-        w.push_str16(if rt.abi_bits == 64 { "zygote64" } else { "zygote" });
+        w.push_str16(if abi_bits == 64 { "zygote64" } else { "zygote" });
         let _ = send_frame(fd, &w.into_bytes(), &[]);
         libc::close(fd);
     }
@@ -337,10 +452,7 @@ unsafe extern "C" fn hook_register_natives(
     methods: *const JniNativeMethod,
     n_methods: JInt,
 ) -> JInt {
-    let Some(rt) = rt_mut() else {
-        return -1;
-    };
-    let Some(orig_reg) = rt.orig_register_natives else {
+    let Some(orig_reg) = with_runtime(|rt| rt.orig_register_natives).flatten() else {
         return -1;
     };
     if methods.is_null() || n_methods <= 0 {
@@ -373,16 +485,24 @@ unsafe extern "C" fn hook_register_natives(
                 if let Some(rep) = replacement {
                     if let (Ok(cn), Ok(cs)) = (CString::new(name), CString::new(sig)) {
                         let gref = jni::new_global_ref(env, cls);
-                        rt.saved_fork_app = Some(SavedZygoteMethod {
-                            cls_global: gref,
-                            name: cn,
-                            sig: cs,
-                            orig_fn: m.fn_ptr,
-                            arity,
+                        if gref.is_null() {
+                            with_runtime(|rt| rt.unsupported_registration = true);
+                            continue;
+                        }
+                        with_runtime(|rt| {
+                            rt.saved_fork_app = Some(SavedZygoteMethod {
+                                cls_global: gref,
+                                name: cn,
+                                sig: cs,
+                                orig_fn: m.fn_ptr,
+                                arity,
+                            })
                         });
                         m.fn_ptr = rep;
                         probe_target = Some((m.name, m.signature, rep));
                     }
+                } else {
+                    reject_registration(name, sig);
                 }
             }
             "nativeSpecializeAppProcess" => {
@@ -396,15 +516,23 @@ unsafe extern "C" fn hook_register_natives(
                 if let Some(rep) = replacement {
                     if let (Ok(cn), Ok(cs)) = (CString::new(name), CString::new(sig)) {
                         let gref = jni::new_global_ref(env, cls);
-                        rt.saved_spec_app = Some(SavedZygoteMethod {
-                            cls_global: gref,
-                            name: cn,
-                            sig: cs,
-                            orig_fn: m.fn_ptr,
-                            arity,
+                        if gref.is_null() {
+                            with_runtime(|rt| rt.unsupported_registration = true);
+                            continue;
+                        }
+                        with_runtime(|rt| {
+                            rt.saved_spec_app = Some(SavedZygoteMethod {
+                                cls_global: gref,
+                                name: cn,
+                                sig: cs,
+                                orig_fn: m.fn_ptr,
+                                arity,
+                            })
                         });
                         m.fn_ptr = rep;
                     }
+                } else {
+                    reject_registration(name, sig);
                 }
             }
             "nativeForkSystemServer" => {
@@ -412,15 +540,23 @@ unsafe extern "C" fn hook_register_natives(
                 if arity == 7 {
                     if let (Ok(cn), Ok(cs)) = (CString::new(name), CString::new(sig)) {
                         let gref = jni::new_global_ref(env, cls);
-                        rt.saved_fork_server = Some(SavedZygoteMethod {
-                            cls_global: gref,
-                            name: cn,
-                            sig: cs,
-                            orig_fn: m.fn_ptr,
-                            arity: 7,
+                        if gref.is_null() {
+                            with_runtime(|rt| rt.unsupported_registration = true);
+                            continue;
+                        }
+                        with_runtime(|rt| {
+                            rt.saved_fork_server = Some(SavedZygoteMethod {
+                                cls_global: gref,
+                                name: cn,
+                                sig: cs,
+                                orig_fn: m.fn_ptr,
+                                arity: 7,
+                            })
                         });
                         m.fn_ptr = rust_fork_server as *mut c_void;
                     }
+                } else {
+                    reject_registration(name, sig);
                 }
             }
             _ => {}
@@ -432,8 +568,24 @@ unsafe extern "C" fn hook_register_natives(
         if let Some((pname, psig, pfn)) = probe_target {
             jni::probe_art_jni_offset(env, cls, pname, psig, pfn);
         }
+    } else {
+        with_runtime(|rt| rt.unsupported_registration = true);
     }
     rc
+}
+
+fn reject_registration(name: &str, signature: &str) {
+    with_runtime(|rt| rt.unsupported_registration = true);
+    log_msg(&format!(
+        "unsupported Zygote JNI signature {name}{signature}; readiness disabled"
+    ));
+}
+
+fn registration_ready(rt: &GlobalRuntime) -> bool {
+    !rt.unsupported_registration
+        && rt.saved_fork_app.is_some()
+        && rt.saved_spec_app.is_some()
+        && rt.saved_fork_server.is_some()
 }
 
 // ============================================================================
@@ -541,14 +693,14 @@ fn can_defer_fork(has_fork_common: bool, spec_arity: Option<usize>, fork_arity: 
 }
 
 unsafe extern "C" fn hook_fork() -> pid_t {
-    let (orig_fork, in_spec, can_defer) = match rt_mut() {
-        Some(rt) => (
+    let (orig_fork, in_spec, can_defer) = with_runtime(|rt| {
+        (
             rt.orig_fork,
             rt.in_fork_specialize,
             rt.child.as_ref().is_some_and(|c| c.can_defer_specialize),
-        ),
-        None => (None, false, false),
-    };
+        )
+    })
+    .unwrap_or((None, false, false));
     let Some(orig_fork) = orig_fork else {
         return libc::fork();
     };
@@ -568,21 +720,26 @@ unsafe extern "C" fn hook_fork_common(
     a4: usize,
     a5: usize,
 ) -> pid_t {
-    let orig = rt_mut().and_then(|rt| rt.orig_fork_common);
+    let orig = with_runtime(|rt| rt.orig_fork_common).flatten();
     let Some(orig) = orig else {
         return -1;
     };
     let pid = orig(a0, a1, a2, a3, a4, a5);
     if pid == 0 {
-        if let Some(rt) = rt_mut() {
+        let deferred = with_runtime(|rt| {
             if rt.in_fork_specialize {
                 if let Some(c) = rt.child.as_mut() {
                     if !c.is_system_server && c.can_defer_specialize && !c.deferred_specialize {
                         c.deferred_specialize = true;
-                        return DEFERRED_CHILD_SENTINEL;
+                        return true;
                     }
                 }
             }
+            false
+        })
+        .unwrap_or(false);
+        if deferred {
+            return DEFERRED_CHILD_SENTINEL;
         }
     }
     pid
@@ -605,14 +762,16 @@ unsafe fn run_fallback_umount(child: &mut ChildState, already_unshared: bool) {
 }
 
 unsafe extern "C" fn hook_unshare(flags: c_int) -> c_int {
-    let orig_unshare = rt_mut().and_then(|rt| rt.orig_unshare);
+    let orig_unshare = with_runtime(|rt| rt.orig_unshare).flatten();
     let Some(orig_unshare) = orig_unshare else {
         return libc::unshare(flags);
     };
     let rc = orig_unshare(flags);
     if rc == 0 && (flags & CLONE_NEWNS) != 0 {
-        if let Some(child) = rt_mut().and_then(|rt| rt.child.as_mut()) {
-            run_fallback_umount(child, true);
+        let child = with_runtime(|rt| rt.child.take()).flatten();
+        if let Some(mut child) = child {
+            run_fallback_umount(&mut child, true);
+            with_runtime(|rt| rt.child = Some(child));
         }
     }
     rc
@@ -624,23 +783,29 @@ unsafe extern "C" fn hook_selinux_setcontext(
     seinfo: *const c_char,
     name: *const c_char,
 ) -> c_int {
-    let orig = if let Some(rt) = rt_mut() {
-        if let Some(child) = rt.child.as_mut() {
-            run_fallback_umount(child, false);
-            // Ensure no privileged Flygisk IPC socket fd survives into untrusted_app.
-            if child.ipc_fd >= 0 {
-                libc::close(child.ipc_fd);
-                child.ipc_fd = -1;
-            }
+    let orig = with_runtime(|rt| rt.orig_selinux_setcontext)
+        .flatten()
+        .or_else(|| {
+            let p = dlsym(
+                RTLD_DEFAULT,
+                b"selinux_android_setcontext\0".as_ptr().cast(),
+            );
+            (!p.is_null()).then(|| core::mem::transmute::<*mut c_void, SelinuxSetContextFn>(p))
+        });
+    let child = with_runtime(|rt| rt.child.take()).flatten();
+    if let Some(mut child) = child {
+        run_fallback_umount(&mut child, false);
+        // Ensure no privileged Flygisk IPC socket fd survives into untrusted_app.
+        if child.ipc_fd >= 0 {
+            libc::close(child.ipc_fd);
+            child.ipc_fd = -1;
         }
-        rt.orig_selinux_setcontext
-    } else {
-        None
-    };
+        with_runtime(|rt| rt.child = Some(child));
+    }
     if let Some(orig) = orig {
         return orig(uid, is_system_server, seinfo, name);
     }
-    0
+    -1
 }
 
 fn should_umount_child(child: &ChildState) -> bool {
@@ -666,7 +831,8 @@ unsafe fn load_module_so_from_fd(id: &str, fd: RawFd) -> *mut c_void {
         library_fd_offset: 0,
         library_namespace: core::ptr::null_mut(),
     };
-    let name = CString::new(format!("lib{id}.so")).unwrap_or_else(|_| CString::new("libmod.so").unwrap());
+    let name =
+        CString::new(format!("lib{id}.so")).unwrap_or_else(|_| CString::new("libmod.so").unwrap());
     ext_fn(name.as_ptr(), RTLD_NOW | RTLD_LOCAL, &ext)
 }
 
@@ -700,36 +866,126 @@ unsafe fn connect_with_rediscovery(abi_bits: u8, cached_sock: &mut Vec<u8>) -> O
     connect_unix(cached_sock).ok()
 }
 
+struct ArgumentSnapshot(Vec<(*mut u8, Vec<u8>)>);
+
+impl ArgumentSnapshot {
+    unsafe fn remember<T: Copy>(&mut self, slot: *mut T) {
+        if !slot.is_null() {
+            // Callers pass only initialized scalars and pointers, which have no padding.
+            let bytes = core::slice::from_raw_parts(slot.cast::<u8>(), core::mem::size_of::<T>());
+            self.0.push((slot.cast(), bytes.to_vec()));
+        }
+    }
+
+    unsafe fn capture(app: *mut AppSpecializeArgs, server: *mut ServerSpecializeArgs) -> Self {
+        let mut snapshot = Self(Vec::new());
+        // Save pointer fields as well as their scalar/handle storage, not Java object contents.
+        macro_rules! fields {
+            ($args:ident, $($field:ident),+ $(,)?) => {
+                if !$args.is_null() {
+                    $(snapshot.remember(core::ptr::addr_of_mut!((*$args).$field));
+                      snapshot.remember((*$args).$field);)+
+                }
+            };
+        }
+        fields!(
+            app,
+            uid,
+            gid,
+            gids,
+            runtime_flags,
+            rlimits,
+            mount_external,
+            se_info,
+            nice_name,
+            instruction_set,
+            app_data_dir,
+            fds_to_ignore,
+            is_child_zygote,
+            is_top_app,
+            pkg_data_info_list,
+            whitelisted_data_info_list,
+            mount_data_dirs,
+            mount_storage_dirs,
+            mount_sysprop_overrides
+        );
+        fields!(
+            server,
+            uid,
+            gid,
+            gids,
+            runtime_flags,
+            permitted_capabilities,
+            effective_capabilities
+        );
+        snapshot
+    }
+
+    unsafe fn restore_changes(self) -> bool {
+        let mut changed = false;
+        for (slot, original) in self.0 {
+            if core::slice::from_raw_parts(slot, original.len()) != original {
+                core::ptr::copy_nonoverlapping(original.as_ptr(), slot, original.len());
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+unsafe fn run_pre_callback(
+    abi: &ModuleAbi,
+    is_server: bool,
+    app_args: *mut AppSpecializeArgs,
+    server_args: *mut ServerSpecializeArgs,
+    arguments_forwarded: bool,
+) -> bool {
+    let snapshot = (!arguments_forwarded).then(|| ArgumentSnapshot::capture(app_args, server_args));
+    if is_server {
+        if let Some(callback) = abi.pre_server_specialize {
+            callback(abi.impl_, server_args);
+        }
+    } else {
+        abi.pre_app(app_args);
+    }
+    snapshot.is_some_and(|snapshot| snapshot.restore_changes())
+}
+
 unsafe fn on_pre_specialize_in_child() {
-    let (abi_bits, uid, is_system_server, nice_name, app_data_dir, ipc_fd) = {
-        let Some(rt) = rt_mut() else {
-            return;
-        };
-        let Some(child) = rt.child.as_mut() else {
-            return;
-        };
+    let prepared = with_runtime(|rt| {
+        let child = rt.child.as_mut()?;
         if child.pre_ran {
-            return;
+            return None;
         }
         child.pre_ran = true;
-        if child.is_child_zygote {
+        if child.is_child_zygote || rt.unsupported_registration {
             child.policy_bits = POLICY_SELF_UNLOAD | POLICY_RESTORE_PLT | POLICY_RESTORE_JNI;
-            return;
+            return None;
         }
-        let abi = rt.abi_bits;
-        let uid = child.uid;
-        let is_srv = child.is_system_server;
-        let nice = child.nice_name.clone();
-        let data = child.app_data_dir.clone();
-        let Some(fd) = connect_with_rediscovery(abi, &mut rt.sock_addr) else {
-            debug_msg("child failed to connect to flygiskd");
-            return;
-        };
-        if let Some(c) = rt.child.as_mut() {
-            c.ipc_fd = fd;
-        }
-        (abi, uid, is_srv, nice, data, fd)
+        Some((
+            rt.abi_bits,
+            child.uid,
+            child.is_system_server,
+            child.nice_name.clone(),
+            child.app_data_dir.clone(),
+            rt.sock_addr.clone(),
+        ))
+    })
+    .flatten();
+    let Some((abi_bits, uid, is_system_server, nice_name, app_data_dir, mut sock_addr)) = prepared
+    else {
+        return;
     };
+    let Some(ipc_fd) = connect_with_rediscovery(abi_bits, &mut sock_addr) else {
+        debug_msg("child failed to connect to flygiskd");
+        return;
+    };
+    with_runtime(|rt| {
+        rt.sock_addr = sock_addr;
+        if let Some(c) = rt.child.as_mut() {
+            c.ipc_fd = ipc_fd;
+        }
+    });
 
     let mut w = WireWriter::new(OP_GET_PROCESS_PLAN);
     w.push_u8(abi_bits);
@@ -768,7 +1024,7 @@ unsafe fn on_pre_specialize_in_child() {
         return;
     };
 
-    if let Some(rt) = rt_mut() {
+    with_runtime(|rt| {
         if (policy_bits & POLICY_DEBUG_LOG) != 0 {
             rt.debug_log = true;
         }
@@ -776,7 +1032,7 @@ unsafe fn on_pre_specialize_in_child() {
             child.flags = flags;
             child.policy_bits = policy_bits;
         }
-    }
+    });
 
     let mut specs: Vec<(u16, String)> = Vec::with_capacity(mod_count as usize);
     for _ in 0..mod_count {
@@ -795,9 +1051,7 @@ unsafe fn on_pre_specialize_in_child() {
             }
         }
     }
-    if let Some(child) = rt_mut().and_then(|rt| rt.child.as_mut()) {
-        child.umount_targets = umount_targets;
-    }
+    with_child(|child| child.umount_targets = umount_targets);
 
     while fds.len() < specs.len() {
         match recv_frame(ipc_fd, 256) {
@@ -832,12 +1086,7 @@ unsafe fn on_pre_specialize_in_child() {
                 register_module: Some(api_register_module),
             };
 
-            // Push entry and drop &mut GlobalRuntime BEFORE calling foreign entry_fn!
-            let (api_ptr, env) = {
-                let Some(child) = rt_mut().and_then(|rt| rt.child.as_mut()) else {
-                    dlclose(handle);
-                    continue;
-                };
+            let entry = with_child(|child| {
                 let mod_slot_idx = child.modules.len();
                 api_table.base.impl_ = (mod_slot_idx + 1) as *mut c_void;
                 let api_ptr: *mut ApiTable = &mut *api_table;
@@ -852,6 +1101,10 @@ unsafe fn on_pre_specialize_in_child() {
                     force_umount: false,
                 });
                 (api_ptr, env)
+            });
+            let Some((api_ptr, env)) = entry else {
+                dlclose(handle);
+                continue;
             };
 
             let entry_fn: ZygiskModuleEntryFn = core::mem::transmute(entry_sym);
@@ -866,43 +1119,57 @@ unsafe fn on_pre_specialize_in_child() {
     }
 
     // Invoke preAppSpecialize / preServerSpecialize without holding &mut GlobalRuntime.
-    let mod_len = rt_mut()
-        .and_then(|rt| rt.child.as_ref())
-        .map(|c| c.modules.len())
-        .unwrap_or(0);
+    let mod_len = with_child(|c| c.modules.len()).unwrap_or(0);
     for i in 0..mod_len {
-        let call = {
-            let Some(c) = rt_mut().and_then(|rt| rt.child.as_ref()) else {
-                break;
-            };
+        let call = with_child(|c| {
             let abi_ptr = c.modules[i].module_abi;
             if abi_ptr.is_null() {
                 None
             } else {
-                Some((abi_ptr, c.is_system_server, c.app_args, c.server_args))
+                Some((
+                    abi_ptr,
+                    c.is_system_server,
+                    c.app_args,
+                    c.server_args,
+                    c.arguments_forwarded,
+                ))
             }
-        };
-        if let Some((abi_ptr, is_srv, app_args, server_args)) = call {
-            let abi = &*abi_ptr;
-            if is_srv {
-                if let Some(f) = abi.pre_server_specialize {
-                    f(abi.impl_, server_args);
-                }
-            } else {
-                abi.pre_app(app_args);
+        })
+        .flatten();
+        if let Some((abi_ptr, is_srv, app_args, server_args, arguments_forwarded)) = call {
+            if run_pre_callback(
+                &*abi_ptr,
+                is_srv,
+                app_args,
+                server_args,
+                arguments_forwarded,
+            ) {
+                with_child(|c| c.mutation_rejected = true);
+                let path = if is_srv {
+                    "system-server"
+                } else {
+                    "app fork fallback"
+                };
+                log_msg(&format!("unsupported {path} argument mutation rejected; Android keeps its original scalar values and handles"));
             }
         }
     }
 
-    if let Some(c) = rt_mut().and_then(|r| r.child.as_mut()) {
-        if !c.exempted_fds.is_empty() && !c.is_system_server && !c.app_args.is_null() {
-            let fds_ptr = (*c.app_args).fds_to_ignore;
-            if !fds_ptr.is_null() {
-                let updated = jni::append_fds_to_int_array(c.env, *fds_ptr, &c.exempted_fds);
-                *fds_ptr = updated;
-            }
+    let exempt = with_child(|c| {
+        (
+            c.env,
+            c.app_args,
+            c.exempted_fds.clone(),
+            c.arguments_forwarded,
+        )
+    });
+    if let Some((env, app_args, fds, true)) = exempt {
+        if !fds.is_empty() && !app_args.is_null() && !(*app_args).fds_to_ignore.is_null() {
+            let fds_ptr = (*app_args).fds_to_ignore;
+            *fds_ptr = jni::append_fds_to_int_array(env, *fds_ptr, &fds);
         }
-
+    }
+    let event = with_child(|c| {
         let loaded_count = c
             .modules
             .iter()
@@ -913,9 +1180,10 @@ unsafe fn on_pre_specialize_in_child() {
             && (c.policy_bits & POLICY_RESTORE_PLT) != 0
             && (c.policy_bits & POLICY_RESTORE_JNI) != 0
             && loaded_count == 0;
-        let umount_planned = c.umounted
-            || ((c.flags & PROCESS_ON_DENYLIST) != 0 && !c.is_system_server);
-        if c.ipc_fd >= 0 {
+        let umount_planned =
+            c.umounted || ((c.flags & PROCESS_ON_DENYLIST) != 0 && !c.is_system_server);
+        let fd = core::mem::replace(&mut c.ipc_fd, -1);
+        if fd >= 0 && !c.mutation_rejected {
             let mut ev = WireWriter::new(OP_REPORT_EVENT);
             ev.push_u8(if c.is_system_server {
                 EVENT_SERVER_DONE
@@ -928,30 +1196,33 @@ unsafe fn on_pre_specialize_in_child() {
             ev.push_u8(if will_self_unload { 1 } else { 0 });
             ev.push_u8(if umount_planned { 1 } else { 0 });
             ev.push_str16(&c.nice_name);
-            let _ = send_frame(c.ipc_fd, &ev.into_bytes(), &[]);
-            libc::close(c.ipc_fd);
-            c.ipc_fd = -1;
+            (fd, Some(ev.into_bytes()))
+        } else {
+            (fd, None)
+        }
+    });
+    if let Some((fd, event)) = event {
+        if let Some(event) = event {
+            let _ = send_frame(fd, &event, &[]);
+        }
+        if fd >= 0 {
+            libc::close(fd);
         }
     }
 }
 
 unsafe fn on_post_specialize_in_child() {
-    let mod_len = rt_mut()
-        .and_then(|rt| rt.child.as_ref())
-        .map(|c| c.modules.len())
-        .unwrap_or(0);
+    let mod_len = with_child(|c| c.modules.len()).unwrap_or(0);
     for i in 0..mod_len {
-        let call = {
-            let Some(c) = rt_mut().and_then(|rt| rt.child.as_ref()) else {
-                break;
-            };
+        let call = with_child(|c| {
             let abi_ptr = c.modules[i].module_abi;
             if abi_ptr.is_null() {
                 None
             } else {
                 Some((abi_ptr, c.is_system_server, c.app_args, c.server_args))
             }
-        };
+        })
+        .flatten();
         if let Some((abi_ptr, is_srv, app_args, server_args)) = call {
             let abi = &*abi_ptr;
             if is_srv {
@@ -964,10 +1235,7 @@ unsafe fn on_post_specialize_in_child() {
         }
     }
 
-    let Some(rt) = rt_mut() else {
-        return;
-    };
-    let Some(mut child) = rt.child.take() else {
+    let Some(mut child) = with_runtime(|rt| rt.child.take()).flatten() else {
         return;
     };
 
@@ -988,7 +1256,7 @@ unsafe fn on_post_specialize_in_child() {
     };
 
     let jni_restored = if (child.policy_bits & POLICY_RESTORE_JNI) != 0 && !child.env.is_null() {
-        restore_zygote_jni_methods(rt, child.env)
+        restore_zygote_jni_methods(child.env)
     } else {
         false
     };
@@ -1023,11 +1291,22 @@ unsafe fn on_post_specialize_in_child() {
 
     // Only self-unload when every Flygisk PLT and JNI hook was cleanly restored.
     if should_unload {
-        zeroize_bytes(&mut rt.sock_addr);
-        rt.sock_addr.clear();
-        match unload::arm_self_unload() {
-            Ok(()) => debug_msg(&format!("armed self-unload for {}", child.nice_name)),
-            Err(reason) => debug_msg(&format!("self-unload skipped for {}: {reason}", child.nice_name)),
+        let debug_log = with_runtime(|rt| {
+            zeroize_bytes(&mut rt.sock_addr);
+            rt.sock_addr.clear();
+            rt.debug_log
+        })
+        .unwrap_or(false);
+        replace_runtime(None);
+        let result = unload::arm_self_unload();
+        if debug_log {
+            match result {
+                Ok(()) => log_msg(&format!("armed self-unload for {}", child.nice_name)),
+                Err(reason) => log_msg(&format!(
+                    "self-unload skipped for {}: {reason}",
+                    child.nice_name
+                )),
+            }
         }
     }
     zeroize_string(&mut child.nice_name);
@@ -1046,13 +1325,18 @@ fn zeroize_string(s: &mut String) {
     s.clear();
 }
 
-unsafe fn restore_zygote_jni_methods(rt: &mut GlobalRuntime, env: *mut JniEnv) -> bool {
+unsafe fn restore_zygote_jni_methods(env: *mut JniEnv) -> bool {
+    let Some(slots) = with_runtime(|rt| {
+        [
+            rt.saved_fork_app.take(),
+            rt.saved_spec_app.take(),
+            rt.saved_fork_server.take(),
+        ]
+    }) else {
+        return false;
+    };
     let mut all_ok = true;
-    for slot in [
-        rt.saved_fork_app.take(),
-        rt.saved_spec_app.take(),
-        rt.saved_fork_server.take(),
-    ] {
+    for (index, slot) in slots.into_iter().enumerate() {
         if let Some(saved) = slot {
             let method = JniNativeMethod {
                 name: saved.name.as_ptr(),
@@ -1063,8 +1347,14 @@ unsafe fn restore_zygote_jni_methods(rt: &mut GlobalRuntime, env: *mut JniEnv) -
             if jni::exception_check(env) || rc != 0 {
                 jni::exception_clear(env);
                 all_ok = false;
+                with_runtime(|rt| match index {
+                    0 => rt.saved_fork_app = Some(saved),
+                    1 => rt.saved_spec_app = Some(saved),
+                    _ => rt.saved_fork_server = Some(saved),
+                });
+            } else {
+                jni::delete_global_ref(env, saved.cls_global);
             }
-            jni::delete_global_ref(env, saved.cls_global);
         }
     }
     all_ok
@@ -1098,18 +1388,18 @@ unsafe extern "C" fn api_register_module(table: *mut ApiTable, module: *mut Modu
     let Some(idx) = mod_index_from_impl((*table).base.impl_) else {
         return false;
     };
-    let Some(child) = rt_mut().and_then(|r| r.child.as_mut()) else {
-        return false;
-    };
-    let Some(entry) = child.modules.get_mut(idx) else {
-        return false;
-    };
-    if !entry.module_abi.is_null() || !core::ptr::eq(&*entry.api_table, table) {
-        return false;
-    }
-    configure_api_table(&mut *table, ver);
-    entry.module_abi = module;
-    true
+    with_child(|child| {
+        let Some(entry) = child.modules.get_mut(idx) else {
+            return false;
+        };
+        if !entry.module_abi.is_null() || !core::ptr::eq(&*entry.api_table, table) {
+            return false;
+        }
+        configure_api_table(&mut *table, ver);
+        entry.module_abi = module;
+        true
+    })
+    .unwrap_or(false)
 }
 
 unsafe fn configure_api_table(table: &mut ApiTable, version: libc::c_long) {
@@ -1254,10 +1544,7 @@ unsafe extern "C" fn api_legacy_plt_hook_register(
     replacement: *mut c_void,
     backup: *mut *mut c_void,
 ) {
-    if symbol.is_null()
-        || replacement.is_null()
-        || rt_mut().and_then(|r| r.child.as_ref()).is_none()
-    {
+    if symbol.is_null() || replacement.is_null() || with_child(|_| ()).is_none() {
         return;
     }
     let Some(regex) = LegacyRegex::compile(regex) else {
@@ -1274,7 +1561,7 @@ unsafe extern "C" fn api_legacy_plt_hook_register(
 }
 
 unsafe extern "C" fn api_legacy_plt_hook_exclude(regex: *const c_char, symbol: *const c_char) {
-    if rt_mut().and_then(|r| r.child.as_ref()).is_none() {
+    if with_child(|_| ()).is_none() {
         return;
     }
     let Some(regex) = LegacyRegex::compile(regex) else {
@@ -1289,7 +1576,7 @@ unsafe extern "C" fn api_legacy_plt_hook_exclude(regex: *const c_char, symbol: *
 }
 
 unsafe extern "C" fn api_legacy_plt_hook_commit() -> bool {
-    if rt_mut().and_then(|r| r.child.as_ref()).is_none() {
+    if with_child(|_| ()).is_none() {
         return false;
     }
     let pending = match LEGACY_PLT_PENDING.lock() {
@@ -1316,13 +1603,23 @@ unsafe extern "C" fn api_exempt_fd(fd: c_int) -> bool {
     if fd < 0 {
         return false;
     }
-    if let Some(child) = rt_mut().and_then(|r| r.child.as_mut()) {
+    with_runtime(|rt| {
+        let Some(child) = rt.child.as_mut() else {
+            return false;
+        };
+        if !child.arguments_forwarded || child.app_args.is_null() {
+            return false;
+        }
+        if (*child.app_args).fds_to_ignore.is_null() {
+            // Direct specialization runs after ForkCommon's descriptor cleanup.
+            return !rt.in_fork_specialize;
+        }
         if !child.exempted_fds.contains(&fd) {
             child.exempted_fds.push(fd);
         }
-        return true;
-    }
-    false
+        true
+    })
+    .unwrap_or(false)
 }
 
 unsafe extern "C" fn api_plt_hook_commit() -> bool {
@@ -1333,26 +1630,25 @@ unsafe extern "C" fn api_connect_companion(impl_ptr: *mut c_void) -> c_int {
     let Some(idx) = mod_index_from_impl(impl_ptr) else {
         return -1;
     };
-    let Some(rt) = rt_mut() else {
+    let request = with_runtime(|rt| {
+        let child = rt.child.as_ref()?;
+        Some((rt.abi_bits, child.ipc_fd, child.modules.get(idx)?.index))
+    })
+    .flatten();
+    let Some((abi_bits, ipc_fd, index)) = request else {
         return -1;
     };
-    let Some(child) = rt.child.as_ref() else {
-        return -1;
-    };
-    let Some(entry) = child.modules.get(idx) else {
-        return -1;
-    };
-    if child.ipc_fd < 0 {
+    if ipc_fd < 0 {
         return -1;
     }
 
     let mut w = WireWriter::new(OP_CONNECT_COMPANION);
-    w.push_u8(rt.abi_bits);
-    w.push_u16(entry.index);
-    if send_frame(child.ipc_fd, &w.into_bytes(), &[]).is_err() {
+    w.push_u8(abi_bits);
+    w.push_u16(index);
+    if send_frame(ipc_fd, &w.into_bytes(), &[]).is_err() {
         return -1;
     }
-    let Ok((resp, fds)) = recv_frame(child.ipc_fd, 256) else {
+    let Ok((resp, fds)) = recv_frame(ipc_fd, 256) else {
         return -1;
     };
     if resp.first().copied() != Some(STATUS_OK) || fds.is_empty() {
@@ -1369,39 +1665,36 @@ unsafe extern "C" fn api_set_option(impl_ptr: *mut c_void, opt: c_int) {
     let Some(idx) = mod_index_from_impl(impl_ptr) else {
         return;
     };
-    let Some(child) = rt_mut().and_then(|r| r.child.as_mut()) else {
-        return;
-    };
-    let Some(entry) = child.modules.get_mut(idx) else {
-        return;
-    };
-    match opt {
-        OPT_FORCE_DENYLIST_UNMOUNT => entry.force_umount = true,
-        OPT_DLCLOSE_MODULE_LIBRARY => entry.allow_unload = true,
-        _ => {}
-    }
+    with_child(|child| {
+        let Some(entry) = child.modules.get_mut(idx) else {
+            return;
+        };
+        match opt {
+            OPT_FORCE_DENYLIST_UNMOUNT => entry.force_umount = true,
+            OPT_DLCLOSE_MODULE_LIBRARY => entry.allow_unload = true,
+            _ => {}
+        }
+    });
 }
 
 unsafe extern "C" fn api_get_module_dir(impl_ptr: *mut c_void) -> c_int {
     let Some(idx) = mod_index_from_impl(impl_ptr) else {
         return -1;
     };
-    let Some(child) = rt_mut().and_then(|r| r.child.as_ref()) else {
+    let request = with_child(|child| Some((child.ipc_fd, child.modules.get(idx)?.index))).flatten();
+    let Some((ipc_fd, index)) = request else {
         return -1;
     };
-    let Some(entry) = child.modules.get(idx) else {
-        return -1;
-    };
-    if child.ipc_fd < 0 {
+    if ipc_fd < 0 {
         return -1;
     }
 
     let mut w = WireWriter::new(OP_GET_MODULE_DIR);
-    w.push_u16(entry.index);
-    if send_frame(child.ipc_fd, &w.into_bytes(), &[]).is_err() {
+    w.push_u16(index);
+    if send_frame(ipc_fd, &w.into_bytes(), &[]).is_err() {
         return -1;
     }
-    let Ok((resp, fds)) = recv_frame(child.ipc_fd, 256) else {
+    let Ok((resp, fds)) = recv_frame(ipc_fd, 256) else {
         return -1;
     };
     if resp.first().copied() != Some(STATUS_OK) || fds.is_empty() {
@@ -1415,14 +1708,11 @@ unsafe extern "C" fn api_get_module_dir(impl_ptr: *mut c_void) -> c_int {
 }
 
 unsafe extern "C" fn api_get_flags(_impl_ptr: *mut c_void) -> u32 {
-    rt_mut()
-        .and_then(|r| r.child.as_ref())
-        .map(|c| c.flags)
-        .unwrap_or(0)
+    with_child(|c| c.flags).unwrap_or(0)
 }
 
 // ============================================================================
-// Zygote JNI trampoline implementations (Android 10-16 arities)
+// Zygote JNI trampoline implementations (Android 11+ arities)
 // ============================================================================
 
 unsafe fn prepare_app_child(
@@ -1437,66 +1727,72 @@ unsafe fn prepare_app_child(
     unload::reset_unload_ctx();
     let nice = jni::jstring_to_string(env, nice_name);
     let data_dir = jni::jstring_to_string(env, app_data_dir);
-    let rt = rt_mut()?;
-    let orig_ptr = if for_fork {
-        rt.saved_fork_app.as_ref()?.orig_fn
-    } else {
-        rt.saved_spec_app.as_ref()?.orig_fn
-    };
-    let can_defer_specialize = for_fork
-        && can_defer_fork(
-            rt.orig_fork_common.is_some(),
-            rt.saved_spec_app.as_ref().map(|s| s.arity),
-            fork_arity,
-        );
-    let is_child_zygote = !app_args.is_null()
-        && !(*app_args).is_child_zygote.is_null()
-        && *(*app_args).is_child_zygote != 0;
-    rt.child = Some(ChildState {
-        env,
-        uid: uid.max(0) as u32,
-        nice_name: nice,
-        app_data_dir: data_dir,
-        is_system_server: false,
-        is_child_zygote,
-        flags: 0,
-        policy_bits: 0,
-        ipc_fd: -1,
-        modules: Vec::new(),
-        exempted_fds: Vec::new(),
-        umount_targets: Vec::new(),
-        umounted: false,
-        pre_ran: false,
-        can_defer_specialize,
-        deferred_specialize: false,
-        app_args,
-        server_args: core::ptr::null_mut(),
-    });
-    if for_fork {
-        rt.in_fork_specialize = true;
-    }
-    Some(orig_ptr)
+    with_runtime(|rt| {
+        let orig_ptr = if for_fork {
+            rt.saved_fork_app.as_ref()?.orig_fn
+        } else {
+            rt.saved_spec_app.as_ref()?.orig_fn
+        };
+        let can_defer_specialize = for_fork
+            && can_defer_fork(
+                rt.orig_fork_common.is_some(),
+                rt.saved_spec_app.as_ref().map(|s| s.arity),
+                fork_arity,
+            );
+        let is_child_zygote = !app_args.is_null()
+            && !(*app_args).is_child_zygote.is_null()
+            && *(*app_args).is_child_zygote != 0;
+        rt.child = Some(ChildState {
+            env,
+            uid: uid.max(0) as u32,
+            nice_name: nice,
+            app_data_dir: data_dir,
+            is_system_server: false,
+            is_child_zygote,
+            flags: 0,
+            policy_bits: 0,
+            ipc_fd: -1,
+            modules: Vec::new(),
+            exempted_fds: Vec::new(),
+            umount_targets: Vec::new(),
+            umounted: false,
+            pre_ran: false,
+            can_defer_specialize,
+            deferred_specialize: false,
+            arguments_forwarded: !for_fork || can_defer_specialize,
+            mutation_rejected: false,
+            app_args,
+            server_args: core::ptr::null_mut(),
+        });
+        if for_fork {
+            rt.in_fork_specialize = true;
+        }
+        Some(orig_ptr)
+    })
+    .flatten()
 }
 
 unsafe fn take_deferred_specialize() -> Option<*mut c_void> {
-    let rt = rt_mut()?;
-    rt.in_fork_specialize = false;
-    let c = rt.child.as_mut()?;
-    if !c.deferred_specialize {
-        return None;
-    }
-    c.deferred_specialize = false;
-    rt.saved_spec_app.as_ref().map(|s| s.orig_fn)
+    with_runtime(|rt| {
+        rt.in_fork_specialize = false;
+        let c = rt.child.as_mut()?;
+        if !c.deferred_specialize {
+            return None;
+        }
+        c.deferred_specialize = false;
+        rt.saved_spec_app.as_ref().map(|s| s.orig_fn)
+    })
+    .flatten()
 }
 
 unsafe fn finish_fork_call(pid: JInt) {
-    if let Some(rt) = rt_mut() {
+    with_runtime(|rt| {
         rt.in_fork_specialize = false;
-    }
+    });
     if pid == 0 {
         on_post_specialize_in_child();
-    } else if let Some(rt) = rt_mut() {
-        rt.child = None;
+    } else {
+        with_runtime(|rt| rt.child = None);
     }
 }
 
@@ -1992,10 +2288,9 @@ pub unsafe extern "C" fn rust_fork_server(
         permitted_capabilities: &mut permitted_capabilities,
         effective_capabilities: &mut effective_capabilities,
     };
-    let orig_ptr = {
-        let Some(rt) = rt_mut() else { return -1 };
-        let Some(orig_ptr) = rt.saved_fork_server.as_ref().map(|s| s.orig_fn) else { return -1 };
-        unload::reset_unload_ctx();
+    unload::reset_unload_ctx();
+    let orig_ptr = with_runtime(|rt| {
+        let orig_ptr = rt.saved_fork_server.as_ref()?.orig_fn;
         rt.child = Some(ChildState {
             env,
             uid: uid.max(0) as u32,
@@ -2013,20 +2308,41 @@ pub unsafe extern "C" fn rust_fork_server(
             pre_ran: false,
             can_defer_specialize: false,
             deferred_specialize: false,
+            arguments_forwarded: false,
+            mutation_rejected: false,
             app_args: core::ptr::null_mut(),
             server_args: &mut args,
         });
         rt.in_fork_specialize = true;
-        orig_ptr
+        Some(orig_ptr)
+    })
+    .flatten();
+    let Some(orig_ptr) = orig_ptr else {
+        return -1;
     };
 
     type OrigFn = unsafe extern "C" fn(
-        *mut JniEnv, JClass, JInt, JInt, JIntArray, JInt, JObjectArray, JLong, JLong,
+        *mut JniEnv,
+        JClass,
+        JInt,
+        JInt,
+        JIntArray,
+        JInt,
+        JObjectArray,
+        JLong,
+        JLong,
     ) -> JInt;
     let orig: OrigFn = core::mem::transmute(orig_ptr);
     let pid = orig(
-        env, cls, uid, gid, gids, runtime_flags, rlimits,
-        permitted_capabilities, effective_capabilities,
+        env,
+        cls,
+        uid,
+        gid,
+        gids,
+        runtime_flags,
+        rlimits,
+        permitted_capabilities,
+        effective_capabilities,
     );
     finish_fork_call(pid);
     pid
@@ -2035,6 +2351,306 @@ pub unsafe extern "C" fn rust_fork_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn runtime() -> GlobalRuntime {
+        GlobalRuntime {
+            abi_bits: usize::BITS as u8,
+            debug_log: false,
+            sock_addr: Vec::new(),
+            orig_start_reg: None,
+            orig_register_natives: None,
+            orig_fork: None,
+            orig_fork_common: None,
+            orig_unshare: None,
+            orig_selinux_setcontext: None,
+            saved_fork_app: None,
+            saved_spec_app: None,
+            saved_fork_server: None,
+            unsupported_registration: false,
+            in_fork_specialize: false,
+            child: None,
+        }
+    }
+
+    struct RuntimeReset;
+    impl Drop for RuntimeReset {
+        fn drop(&mut self) {
+            replace_runtime(None);
+        }
+    }
+
+    fn set_runtime(rt: GlobalRuntime) -> RuntimeReset {
+        replace_runtime(Some(rt));
+        RuntimeReset
+    }
+
+    fn saved_method(arity: usize) -> SavedZygoteMethod {
+        SavedZygoteMethod {
+            cls_global: core::ptr::null_mut(),
+            name: CString::new("owned").unwrap(),
+            sig: CString::new("()V").unwrap(),
+            orig_fn: core::ptr::dangling_mut::<c_void>(),
+            arity,
+        }
+    }
+
+    #[test]
+    fn runtime_access_rejects_overlapping_borrows_and_other_threads() {
+        let _reset = set_runtime(runtime());
+        with_runtime(|rt| {
+            rt.debug_log = true;
+            assert!(with_runtime(|_| ()).is_none());
+        })
+        .unwrap();
+        assert_eq!(with_runtime(|rt| rt.debug_log), Some(true));
+        assert!(std::thread::spawn(|| with_runtime(|_| ()).is_none())
+            .join()
+            .unwrap());
+    }
+
+    #[test]
+    fn initialization_failure_rolls_back_before_a_successful_retry() {
+        let state = AtomicU8::new(INIT_EMPTY);
+        let installed = RefCell::new(Vec::new());
+        assert_eq!(
+            initialize(
+                &state,
+                || {
+                    installed.borrow_mut().extend(["startReg", "fork"]);
+                    assert_eq!(
+                        initialize(&state, || panic!("nested install"), || true),
+                        -libc::EBUSY
+                    );
+                    Err(libc::ENOENT)
+                },
+                || {
+                    installed.borrow_mut().clear();
+                    true
+                }
+            ),
+            -libc::ENOENT
+        );
+        assert!(installed.borrow().is_empty());
+        assert_eq!(state.load(Ordering::SeqCst), INIT_EMPTY);
+        assert_eq!(
+            initialize(&state, || Ok(()), || panic!("unexpected rollback")),
+            0
+        );
+        assert_eq!(state.load(Ordering::SeqCst), INIT_READY);
+        assert_eq!(
+            initialize(&state, || panic!("already installed"), || true),
+            0
+        );
+    }
+
+    #[test]
+    fn initialization_with_failed_rollback_never_reports_success_or_retries() {
+        let state = AtomicU8::new(INIT_EMPTY);
+        assert_eq!(
+            initialize(&state, || Err(libc::ENOENT), || false),
+            -libc::EIO
+        );
+        assert_eq!(state.load(Ordering::SeqCst), INIT_ROLLBACK_FAILED);
+        assert_eq!(
+            initialize(&state, || panic!("unsafe retry"), || true),
+            -libc::EIO
+        );
+    }
+
+    unsafe extern "C" fn reentrant_register(
+        _: *mut JniEnv,
+        _: JClass,
+        methods: *const JniNativeMethod,
+        count: JInt,
+    ) -> JInt {
+        for method in core::slice::from_raw_parts(methods, count as usize) {
+            assert_eq!(method.fn_ptr, reentrant_start_reg as *mut c_void);
+        }
+        assert_eq!(
+            with_runtime(|rt| {
+                rt.debug_log = true;
+                rt.unsupported_registration
+            }),
+            Some(true)
+        );
+        0
+    }
+
+    unsafe extern "C" fn reentrant_start_reg(env: *mut JniEnv) -> c_int {
+        let register: RegisterNativesFn = core::mem::transmute(*(*env).add(JNI_REGISTER_NATIVES));
+        let method = JniNativeMethod {
+            name: c"nativeForkAndSpecialize".as_ptr(),
+            signature: c"(II[II[[IILjava/lang/String;Ljava/lang/String;[I[IZLjava/lang/String;Ljava/lang/String;)I".as_ptr(),
+            fn_ptr: reentrant_start_reg as *mut c_void,
+        };
+        assert_eq!(
+            count_jni_params(CStr::from_ptr(method.signature).to_str().unwrap()),
+            13
+        );
+        let spec_method = JniNativeMethod {
+            name: c"nativeSpecializeAppProcess".as_ptr(),
+            signature: c"(II[II[[IILjava/lang/String;Ljava/lang/String;ZLjava/lang/String;Ljava/lang/String;)V".as_ptr(),
+            fn_ptr: reentrant_start_reg as *mut c_void,
+        };
+        assert_eq!(
+            count_jni_params(CStr::from_ptr(spec_method.signature).to_str().unwrap()),
+            11
+        );
+        register(
+            env,
+            core::ptr::null_mut(),
+            [method, spec_method].as_ptr(),
+            2,
+        )
+    }
+
+    #[test]
+    fn start_reg_allows_jni_reentry_and_restores_the_original_vtable() {
+        let mut rt = runtime();
+        rt.orig_start_reg = Some(reentrant_start_reg);
+        let _reset = set_runtime(rt);
+        let mut vtable = [core::ptr::null(); JNI_VTABLE_LEN];
+        vtable[JNI_REGISTER_NATIVES] = reentrant_register as *const c_void;
+        let mut env = vtable.as_ptr();
+        assert_eq!(unsafe { hook_start_reg(&mut env) }, 0);
+        assert_eq!(env, vtable.as_ptr());
+        assert_eq!(with_runtime(|rt| rt.debug_log), Some(true));
+        assert_eq!(with_runtime(|rt| registration_ready(rt)), Some(false));
+    }
+
+    #[test]
+    fn android_10_and_incomplete_or_unsupported_registrations_are_not_ready() {
+        assert!(!supported_android_api(29));
+        assert!(!supported_android_api(-1));
+        assert!(supported_android_api(30));
+        let mut rt = runtime();
+        assert!(!registration_ready(&rt));
+        rt.saved_fork_app = Some(saved_method(18));
+        rt.saved_spec_app = Some(saved_method(16));
+        rt.saved_fork_server = Some(saved_method(7));
+        assert!(registration_ready(&rt));
+        rt.unsupported_registration = true;
+        assert!(!registration_ready(&rt));
+    }
+
+    unsafe extern "C" fn mutate_app(_: *mut c_void, args: *mut c_void) {
+        let args = args.cast::<AppSpecializeArgs>();
+        *(*args).runtime_flags = 91;
+        *(*args).gids = 2usize as JIntArray;
+    }
+
+    unsafe extern "C" fn mutate_server(_: *mut c_void, args: *mut ServerSpecializeArgs) {
+        *(*args).runtime_flags = 91;
+        *(*args).permitted_capabilities = 99;
+    }
+
+    unsafe extern "C" fn observe_app(called: *mut c_void, _: *mut c_void) {
+        *called.cast::<bool>() = true;
+    }
+
+    unsafe extern "C" fn observe_server(called: *mut c_void, _: *mut ServerSpecializeArgs) {
+        *called.cast::<bool>() = true;
+    }
+
+    #[test]
+    fn fallback_app_rejects_scalar_and_handle_changes_but_keeps_read_only_callbacks() {
+        let mut flags = 47;
+        let mut gids = 1usize as JIntArray;
+        let mut args: AppSpecializeArgs = unsafe { core::mem::zeroed() };
+        args.runtime_flags = &mut flags;
+        args.gids = &mut gids;
+        let mut abi: ModuleAbi = unsafe { core::mem::zeroed() };
+        abi.api_version = 5;
+        abi.pre_app_specialize = Some(mutate_app);
+        unsafe {
+            assert!(run_pre_callback(
+                &abi,
+                false,
+                &mut args,
+                core::ptr::null_mut(),
+                false
+            ));
+        }
+        assert_eq!((flags, gids as usize), (47, 1));
+        let mut called = false;
+        abi.impl_ = (&mut called as *mut bool).cast();
+        abi.pre_app_specialize = Some(observe_app);
+        assert!(!unsafe { run_pre_callback(&abi, false, &mut args, core::ptr::null_mut(), false) });
+        assert!(called);
+        abi.pre_app_specialize = Some(mutate_app);
+        assert!(!unsafe { run_pre_callback(&abi, false, &mut args, core::ptr::null_mut(), true) });
+        assert_eq!((flags, gids as usize), (91, 2));
+    }
+
+    #[test]
+    fn server_rejects_scalar_and_capability_changes() {
+        let mut flags = 47;
+        let mut capabilities = 3;
+        let mut args: ServerSpecializeArgs = unsafe { core::mem::zeroed() };
+        args.runtime_flags = &mut flags;
+        args.permitted_capabilities = &mut capabilities;
+        let mut abi: ModuleAbi = unsafe { core::mem::zeroed() };
+        abi.pre_server_specialize = Some(mutate_server);
+        assert!(unsafe { run_pre_callback(&abi, true, core::ptr::null_mut(), &mut args, false) });
+        assert_eq!((flags, capabilities), (47, 3));
+        let mut called = false;
+        abi.impl_ = (&mut called as *mut bool).cast();
+        abi.pre_server_specialize = Some(observe_server);
+        assert!(!unsafe { run_pre_callback(&abi, true, core::ptr::null_mut(), &mut args, false) });
+        assert!(called);
+    }
+
+    #[test]
+    fn fallback_app_rejects_fd_exemptions_that_cannot_reach_android() {
+        let mut rt = runtime();
+        rt.saved_fork_app = Some(saved_method(18));
+        let _reset = set_runtime(rt);
+        let mut fds = core::ptr::null_mut();
+        let mut args: AppSpecializeArgs = unsafe { core::mem::zeroed() };
+        args.fds_to_ignore = &mut fds;
+        unsafe {
+            prepare_app_child(
+                core::ptr::null_mut(),
+                10001,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &mut args,
+                true,
+                18,
+            )
+            .unwrap();
+            assert!(!api_exempt_fd(12));
+        }
+        assert_eq!(with_child(|c| c.exempted_fds.len()), Some(0));
+    }
+
+    #[test]
+    fn direct_specialization_accepts_fds_without_a_pending_cleanup_or_ignore_array() {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let mut rt = runtime();
+        rt.saved_spec_app = Some(saved_method(16));
+        let _reset = set_runtime(rt);
+        let mut args: AppSpecializeArgs = unsafe { core::mem::zeroed() };
+        unsafe {
+            prepare_app_child(
+                core::ptr::null_mut(),
+                10001,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &mut args,
+                false,
+                0,
+            )
+            .unwrap();
+            assert!(api_exempt_fd(file.as_raw_fd()));
+            assert!(!api_exempt_fd(-1));
+            assert!(args.fds_to_ignore.is_null());
+            assert_eq!(with_child(|c| c.exempted_fds.len()), Some(0));
+            with_runtime(|rt| rt.in_fork_specialize = true);
+            assert!(!api_exempt_fd(file.as_raw_fd()));
+        }
+    }
 
     #[test]
     fn counts_android14_zygote_signatures() {

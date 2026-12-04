@@ -1,6 +1,19 @@
 use crate::invalid;
 use std::{fs, io};
 
+/// Android ARM64 data pointers can carry a top-byte tag absent from proc maps.
+/// Use this address only for bounds checks; dereference the original pointer.
+pub fn mapping_address(address: usize) -> usize {
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    {
+        address & 0x00ff_ffff_ffff_ffff
+    }
+    #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+    {
+        address
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mapping {
     pub start: usize,
@@ -115,6 +128,17 @@ pub fn self_maps() -> io::Result<Vec<Mapping>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapping_checks_remove_only_android_arm64_pointer_tags() {
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        {
+            assert_eq!(mapping_address(0xb400_0000_1234_5678), 0x1234_5678);
+            assert_eq!(mapping_address(0x0000_0000_1234_5678), 0x1234_5678);
+        }
+        #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+        assert_eq!(mapping_address(usize::MAX), usize::MAX);
+    }
 
     #[test]
     fn preserves_permissions_and_paths_with_spaces() {

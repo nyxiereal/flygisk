@@ -39,6 +39,7 @@ fn fail(error: impl std::fmt::Display) -> c_int {
     1
 }
 fn readable(address: usize, length: usize, flags: c_int) -> bool {
+    let address = flygisk_plt::maps::mapping_address(address);
     address.checked_add(length).is_some_and(|end| {
         flygisk_plt::maps::self_maps().ok().is_some_and(|maps| {
             maps.iter()
@@ -183,8 +184,9 @@ mod engine {
             None
         };
         let status = shadowhook_init(1, false);
+        let mut restored = true;
         if let Some((base, dev, ino, orig)) = hooked_dev_ino {
-            let _ = flygisk_plt::hook::plt_hook_at_base(
+            restored = flygisk_plt::hook::plt_hook_at_base(
                 base,
                 dev as _,
                 ino as _,
@@ -192,11 +194,17 @@ mod engine {
                 orig,
                 core::ptr::null_mut(),
             );
-            ORIG_SHADOWHOOK_DLOPEN.store(0, Ordering::Release);
+            if restored {
+                ORIG_SHADOWHOOK_DLOPEN.store(0, Ordering::Release);
+            }
         }
         let old = SHADOWHOOK_NOTHING_FD.swap(-1, Ordering::AcqRel);
         if old >= 0 {
             libc::close(old);
+        }
+        if !restored {
+            report("ShadowHook dlopen shim could not be restored");
+            return -1;
         }
         status
     }
@@ -247,6 +255,20 @@ mod engine {
     }
 }
 
+fn unhook_registered(
+    hooks: &mut BTreeMap<usize, usize>,
+    address: usize,
+    unhook: impl FnOnce(usize) -> io::Result<()>,
+) -> io::Result<()> {
+    let stub = *hooks
+        .get(&address)
+        .ok_or_else(|| invalid("native inline target was not hooked"))?;
+    unhook(stub)?;
+    // A successful engine call consumes its handle, regardless of nearby code.
+    hooks.remove(&address);
+    Ok(())
+}
+
 unsafe extern "C" fn inline_hook(
     target: *mut c_void,
     replacement: *mut c_void,
@@ -280,20 +302,29 @@ unsafe extern "C" fn inline_hook(
     let previous = core::slice::from_raw_parts(address as *const u8, 32).to_vec();
     match engine::hook(target, replacement, original) {
         Ok(stub) => {
-            if (*original).is_null() || !executable_pointer(*original as usize) {
-                let _ = engine::unhook(stub);
-                *original = core::ptr::null_mut();
-                return fail("inline hook did not return an executable trampoline");
-            }
-            if previous == core::slice::from_raw_parts(address as *const u8, 32) {
-                let _ = engine::unhook(stub);
-                *original = core::ptr::null_mut();
-                return fail("inline hook did not change target code");
-            }
             hooks.insert(address, stub);
+            let error = if (*original).is_null() || !executable_pointer(*original as usize) {
+                Some("inline hook did not return an executable trampoline")
+            } else if previous == core::slice::from_raw_parts(address as *const u8, 32) {
+                Some("inline hook did not change target code")
+            } else {
+                None
+            };
+            if let Some(error) = error {
+                if let Err(cleanup) =
+                    unhook_registered(&mut hooks, address, |stub| engine::unhook(stub))
+                {
+                    report(cleanup);
+                }
+                *original = core::ptr::null_mut();
+                return fail(error);
+            }
             0
         }
-        Err(error) => fail(error),
+        Err(error) => {
+            *original = core::ptr::null_mut();
+            fail(error)
+        }
     }
 }
 unsafe extern "C" fn inline_unhook(target: *mut c_void) -> c_int {
@@ -303,16 +334,12 @@ unsafe extern "C" fn inline_unhook(target: *mut c_void) -> c_int {
     let Ok(mut hooks) = INLINE.lock() else {
         return 1;
     };
-    let Some(stub) = hooks.get(&address) else {
-        return fail("native inline target was not hooked");
-    };
     if !readable(address, 1, libc::PROT_READ) {
         return fail("native inline target is no longer readable");
     }
-    if let Err(error) = engine::unhook(*stub) {
+    if let Err(error) = unhook_registered(&mut hooks, address, |stub| engine::unhook(stub)) {
         return fail(error);
     }
-    hooks.remove(&address);
     0
 }
 
@@ -650,6 +677,43 @@ static START: unsafe extern "C" fn() = start;
 mod tests {
     use super::*;
     use std::ffi::CString;
+
+    #[test]
+    fn successful_unhook_consumes_handle_after_nearby_bytes_change() {
+        let mut bytes = [0u8; 32];
+        let address = bytes.as_ptr() as usize;
+        let mut hooks = BTreeMap::from([(address, 17)]);
+        bytes[24] = 9;
+        let mut consumed = Vec::new();
+        unhook_registered(&mut hooks, address, |stub| {
+            consumed.push(stub);
+            Ok(())
+        })
+        .unwrap();
+        assert!(hooks.is_empty());
+        assert!(unhook_registered(&mut hooks, address, |stub| {
+            consumed.push(stub);
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(consumed, [17]);
+        assert_eq!(bytes[24], 9);
+    }
+
+    #[test]
+    fn failed_unhook_keeps_handle_for_retry_including_install_rollback() {
+        let mut hooks = BTreeMap::from([(23, 17)]);
+        assert!(
+            unhook_registered(&mut hooks, 23, |_| Err(invalid("test engine failure"))).is_err()
+        );
+        assert_eq!(hooks.get(&23), Some(&17));
+        unhook_registered(&mut hooks, 23, |stub| {
+            assert_eq!(stub, 17);
+            Ok(())
+        })
+        .unwrap();
+        assert!(hooks.is_empty());
+    }
     #[no_mangle]
     pub extern "C" fn native_api_contract_fixture(value: i32) -> i32 {
         value + 1

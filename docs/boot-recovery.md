@@ -22,6 +22,18 @@ random IPC address cannot reconnect existing Zygote clients. The service
 records a safe-mode reason, restores NativeBridge if Flygisk still owns it,
 and stops the daemon. It checks every three seconds after startup.
 
+A failed status query first checks the recorded daemon PID and command line.
+A missing daemon enters safe mode immediately. A matching live process gets
+up to three consecutive failed health queries before the service records
+`daemon_unresponsive_reboot_required`. A successful query clears that count.
+Root-manager subprocesses have execution and output-collection deadlines, so
+a stalled helper cannot hold a control command indefinitely.
+
+Each captured root-manager output stream is limited to 1 MiB. A failed policy
+refresh preserves validated exclusions, clears cached grant metadata, and
+uses conservative Automatic policy until a refresh succeeds. `ctl status`
+reports the refresh error in `root_error`.
+
 A boot completes only after `sys.boot_completed=1`, the daemon responds, and
 its required companion and Zygote flags are ready, with live Zygote PIDs.
 `ro.zygote` determines

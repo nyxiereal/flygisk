@@ -422,10 +422,10 @@ impl<'a> WireReader<'a> {
 
     pub fn read_str32(&mut self) -> io::Result<String> {
         let len = self.read_u32()? as usize;
-        if self.pos + len > self.buf.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "str32"));
-        }
-        let s = String::from_utf8_lossy(&self.buf[self.pos..self.pos + len]).into_owned();
+        let bytes = self.buf[self.pos..]
+            .get(..len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "str32"))?;
+        let s = String::from_utf8_lossy(bytes).into_owned();
         self.pos += len;
         Ok(s)
     }
@@ -434,6 +434,16 @@ impl<'a> WireReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_wire_string_returns_an_error_on_every_pointer_width() {
+        let bytes = u32::MAX.to_le_bytes();
+        assert_eq!(
+            WireReader::new(&bytes).read_str32().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
 
     #[test]
     fn frame_and_fd_roundtrip_over_socketpair() {

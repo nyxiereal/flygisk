@@ -38,6 +38,12 @@ fg_running() {
     fg_status | grep -q '"daemon_running":true'
 }
 
+fg_daemon_alive() {
+    [ ! -L "$DATA_DIR/flygiskd.pid" ] || return 1
+    daemon_pid=$(cat "$DATA_DIR/flygiskd.pid" 2>/dev/null) || return 1
+    fg_pid_matches "$daemon_pid"
+}
+
 fg_pid_matches() {
     case "$1" in ''|*[!0-9]*) return 1 ;; esac
     [ "$1" -gt 1 ] || return 1

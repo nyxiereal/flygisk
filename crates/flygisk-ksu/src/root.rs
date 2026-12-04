@@ -33,6 +33,7 @@ impl RootKind {
     }
 }
 
+#[derive(Clone)]
 pub struct RootState {
     pub kind: RootKind,
     pub version: Option<String>,
@@ -108,53 +109,59 @@ impl RootState {
     }
 
     fn refresh_now(&mut self) {
-        self.refreshed = Instant::now();
-        self.grants.clear();
-        self.excluded_uids.clear();
-        self.excluded_processes.clear();
-        self.isolated_processes.clear();
-        self.manager_uid = None;
+        let mut next = self.clone();
+        next.error = None;
+        next.refreshed = Instant::now();
+        next.grants.clear();
+        next.excluded_uids.clear();
+        next.excluded_processes.clear();
+        next.isolated_processes.clear();
+        next.manager_uid = None;
         let result = (|| -> io::Result<()> {
-            match self.kind {
+            match next.kind {
                 RootKind::APatch => {
                     let profiles =
                         parse_apatch(&fs::read_to_string("/data/adb/ap/package_config")?)?;
                     for (uid, (grant, exclude)) in profiles {
                         if grant {
-                            self.grants.insert(uid);
+                            next.grants.insert(uid);
                         }
                         if exclude {
-                            self.excluded_uids.insert(uid);
+                            next.excluded_uids.insert(uid);
                         }
                     }
-                    self.manager_uid = package_uid("me.bmax.apatch");
+                    next.manager_uid = package_uid("me.bmax.apatch");
                 }
                 RootKind::Magisk => {
-                    let binary = self
+                    let binary = next
                         .binary
                         .as_deref()
                         .ok_or_else(|| invalid("Magisk binary missing"))?;
                     // One query keeps the complete snapshot within the one-second CLI budget.
                     let snapshot = command(binary, &["--sqlite", "SELECT 'grant' AS kind, uid AS subject, '' AS value FROM policies WHERE policy=2 AND (until=0 OR until>strftime('%s','now')) UNION ALL SELECT 'deny', package_name, process FROM denylist UNION ALL SELECT 'manager', '', value FROM strings WHERE key='requester'"])?;
-                    self.apply_magisk(&snapshot, package_uid)?;
+                    next.apply_magisk(&snapshot, package_uid)?;
                 }
                 _ => {}
             }
             Ok(())
         })();
-        self.error = result.err().map(|error| error.to_string());
-        if self.error.is_some() {
-            self.grants.clear();
-            self.excluded_uids.clear();
-            self.excluded_processes.clear();
-            self.isolated_processes.clear();
-            self.manager_uid = None;
+        match result {
+            Ok(()) => *self = next,
+            Err(error) => {
+                self.refreshed = next.refreshed;
+                self.error = Some(error.to_string());
+                self.grants.clear();
+                self.manager_uid = None;
+            }
         }
     }
 
     pub fn query_uid_flags(&self, ksu: &KsuState, uid: u32, process: &str) -> (bool, bool) {
         if self.kind == RootKind::KernelSU {
             return ksu.query_uid_flags(uid);
+        }
+        if self.error.is_some() && matches!(self.kind, RootKind::Magisk | RootKind::APatch) {
+            return (false, true);
         }
         (
             self.grants.contains(&uid),
@@ -401,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn magisk_refreshes_real_cli_records_and_drops_grants_on_cli_failure() {
+    fn magisk_refresh_is_atomic_and_policy_errors_are_conservative() {
         let directory =
             std::env::temp_dir().join(format!("flygisk-root-cli-{}", std::process::id()));
         fs::create_dir(&directory).unwrap();
@@ -427,7 +434,10 @@ mod tests {
         };
         state.refresh_now();
         assert!(state.error.is_none());
-        assert_eq!(fs::read_to_string(directory.join("calls")).unwrap(), "call\n");
+        assert_eq!(
+            fs::read_to_string(directory.join("calls")).unwrap(),
+            "call\n"
+        );
         let ksu = KsuState::detect();
         assert_eq!(
             state.query_uid_flags(&ksu, 10001, "com.example.app"),
@@ -468,6 +478,22 @@ mod tests {
             .contains("database unavailable"));
         assert_eq!(
             state.query_uid_flags(&ksu, 10001, "com.example.app:worker"),
+            (false, true)
+        );
+        assert!(state.excluded_processes[&10002].contains("com.example.app:worker"));
+        assert!(state.isolated_processes.contains("com.example.app:worker"));
+        write_cli("printf '%s\\n' 'kind=deny|subject=isolated|value=com.new.app' 'kind=unknown|subject=|value='");
+        state.refresh_now();
+        assert!(state.error.is_some());
+        assert!(!state.isolated_processes.contains("com.new.app"));
+        assert!(state.isolated_processes.contains("com.example.app:worker"));
+        write_cli("exit 0");
+        state.refresh_now();
+        assert!(state.error.is_none());
+        assert!(state.excluded_processes.is_empty());
+        assert!(state.isolated_processes.is_empty());
+        assert_eq!(
+            state.query_uid_flags(&ksu, 99002, "com.example.app:worker"),
             (false, false)
         );
         fs::remove_dir_all(directory).unwrap();

@@ -3,7 +3,7 @@
 use flygisk_abi::zygisk::{
     JClass, JInt, JIntArray, JLong, JObject, JString, JniEnv, JniNativeMethod,
 };
-use flygisk_plt::maps::{self_maps, Mapping};
+use flygisk_plt::maps::{mapping_address, self_maps, Mapping};
 use libc::{c_char, c_int, c_void};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -177,6 +177,7 @@ pub unsafe fn append_fds_to_int_array(
 }
 
 fn readable_range(maps: &[Mapping], address: usize, length: usize) -> bool {
+    let address = mapping_address(address);
     address.checked_add(length).is_some_and(|end| {
         maps.iter()
             .any(|m| m.protection & libc::PROT_READ != 0 && m.start <= address && end <= m.end)
@@ -837,6 +838,25 @@ mod tests {
             },
         );
         ART_JNI_ENTRY_OFFSET.store(previous, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn readable_ranges_validate_tagged_addresses_and_full_mapping_bounds() {
+        let maps = [
+            Mapping::parse("1000-2000 r--p 0 00:00 0").unwrap(),
+            Mapping::parse("2000-3000 ---p 0 00:00 0").unwrap(),
+        ];
+        let tag = if cfg!(all(target_os = "android", target_arch = "aarch64")) {
+            0xb400_0000_0000_0000u64 as usize
+        } else {
+            0
+        };
+        assert!(readable_range(&maps, tag | 0x1000, 0x1000));
+        assert!(readable_range(&maps, tag | 0x1ff8, 8));
+        assert!(!readable_range(&maps, tag | 0x0ff8, 8));
+        assert!(!readable_range(&maps, tag | 0x1ff8, 9));
+        assert!(!readable_range(&maps, tag | 0x2000, 1));
+        assert!(!readable_range(&maps, tag | 0x1ff8, usize::MAX));
     }
 
     #[test]

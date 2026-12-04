@@ -1,6 +1,12 @@
 #!/system/bin/sh
 SKIPUNZIP=0
 
+FLYGISK_ANDROID_API="${API:-$(getprop ro.build.version.sdk)}"
+case "$FLYGISK_ANDROID_API" in
+    ''|*[!0-9]*) abort "! Cannot determine the Android API level" ;;
+esac
+[ "$FLYGISK_ANDROID_API" -ge 30 ] || abort "! Flygisk requires Android 11 (API 30) or newer"
+
 case "$ARCH" in
     arm64) ;;
     arm)

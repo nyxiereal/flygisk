@@ -177,7 +177,8 @@ pub fn plan_at(modules_root: &Path, target_root: &Path) -> io::Result<MountPlan>
                         let expected = Path::new("system").join(partition);
                         if target == expected
                             || target == Path::new("./system").join(partition)
-                            || fs::canonicalize(&src).ok() == fs::canonicalize(path.join(&expected)).ok()
+                            || fs::canonicalize(&src).ok()
+                                == fs::canonicalize(path.join(&expected)).ok()
                         {
                             continue;
                         }
@@ -434,6 +435,29 @@ impl Drop for WorkMount {
     }
 }
 
+fn register_mounts(
+    targets: &BTreeSet<PathBuf>,
+    mut add: impl FnMut(&Path) -> io::Result<bool>,
+    mut remove: impl FnMut(&Path) -> io::Result<()>,
+    notify: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let mut created = Vec::new();
+    let result = (|| {
+        for target in targets {
+            if add(target)? {
+                created.push(target);
+            }
+        }
+        notify()
+    })();
+    if result.is_err() {
+        for target in created.into_iter().rev() {
+            let _ = remove(target);
+        }
+    }
+    result
+}
+
 pub fn execute(plan: &MountPlan, workdir: &Path, ksu: &KsuState) -> io::Result<MountReport> {
     if plan.partitions.is_empty() {
         return Ok(MountReport {
@@ -480,7 +504,6 @@ pub fn execute(plan: &MountPlan, workdir: &Path, ksu: &KsuState) -> io::Result<M
         registrations.insert(target.to_owned());
     }
     let mut mounted = Vec::new();
-    let mut registered = Vec::new();
     let mut partitions: Vec<_> = plan.partitions.keys().collect();
     // Publish parents first so a later /system bind does not cover /system/vendor.
     partitions.sort_by_key(|partition| plan.targets[*partition].components().count());
@@ -496,19 +519,16 @@ pub fn execute(plan: &MountPlan, workdir: &Path, ksu: &KsuState) -> io::Result<M
             )?;
             mounted.push(target.clone());
         }
-        for target in &registrations {
-            ksu.add_try_umount(target)?;
-            registered.push(target.clone());
-        }
-        ksu.notify_module_mounted()?;
-        Ok(())
+        register_mounts(
+            &registrations,
+            |path| ksu.add_try_umount_owned(path),
+            |path| ksu.del_try_umount(path),
+            || ksu.notify_module_mounted(),
+        )
     })();
     if let Err(error) = operation {
         for target in mounted.iter().rev() {
             let _ = detach(target);
-        }
-        for target in registered {
-            let _ = ksu.del_try_umount(&target);
         }
         return Err(error);
     }
@@ -538,6 +558,32 @@ pub fn valid_module_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_rollback_preserves_entries_owned_by_earlier_operations() {
+        let targets = ["a-existing", "b-new", "c-later"]
+            .map(PathBuf::from)
+            .into_iter()
+            .collect();
+        for fail_during_add in [false, true] {
+            let mut removed = Vec::new();
+            let result = register_mounts(
+                &targets,
+                |path| match path.to_str().unwrap() {
+                    "b-new" => Ok(true),
+                    "c-later" if fail_during_add => Err(io::Error::other("add failed")),
+                    _ => Ok(false),
+                },
+                |path| {
+                    removed.push(path.to_owned());
+                    Ok(())
+                },
+                || Err(io::Error::other("notify failed")),
+            );
+            assert!(result.is_err());
+            assert_eq!(removed, [PathBuf::from("b-new")]);
+        }
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     struct Temp(PathBuf);

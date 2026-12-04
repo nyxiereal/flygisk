@@ -86,23 +86,30 @@ pub unsafe fn unmount_paths(targets: &[String], already_unshared: bool) -> usize
         }
     }
     let root = b"/\0";
-    let _ = libc::mount(
-        core::ptr::null(),
-        root.as_ptr() as *const c_char,
-        core::ptr::null(),
-        MS_SLAVE | MS_REC,
-        core::ptr::null(),
-    );
+    detach_after_isolation(
+        targets,
+        || {
+            libc::mount(
+                core::ptr::null(),
+                root.as_ptr() as *const c_char,
+                core::ptr::null(),
+                MS_SLAVE | MS_REC,
+                core::ptr::null(),
+            ) == 0
+        },
+        |path| CString::new(path).is_ok_and(|path| libc::umount2(path.as_ptr(), MNT_DETACH) == 0),
+    )
+}
 
-    let mut detached = 0usize;
-    for path in targets {
-        if let Ok(cpath) = CString::new(path.as_str()) {
-            if libc::umount2(cpath.as_ptr(), MNT_DETACH) == 0 {
-                detached += 1;
-            }
-        }
+fn detach_after_isolation(
+    targets: &[String],
+    isolate: impl FnOnce() -> bool,
+    mut detach: impl FnMut(&str) -> bool,
+) -> usize {
+    if !isolate() {
+        return 0;
     }
-    detached
+    targets.iter().filter(|path| detach(path)).count()
 }
 
 /// Unshares the child mount namespace (making propagation slave) and detaches module mounts.
@@ -125,7 +132,10 @@ pub unsafe fn refresh_mntent_tls() {
     }
     let path = b"/proc/self/mounts\0";
     let mode = b"r\0";
-    let fp = setmntent(path.as_ptr() as *const c_char, mode.as_ptr() as *const c_char);
+    let fp = setmntent(
+        path.as_ptr() as *const c_char,
+        mode.as_ptr() as *const c_char,
+    );
     if !fp.is_null() {
         while !getmntent(fp).is_null() {}
         let _ = endmntent(fp);
@@ -138,6 +148,14 @@ pub unsafe fn refresh_mntent_tls() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_isolation_never_detaches_a_mount() {
+        let targets = vec!["/system/example".into()];
+        let detached = detach_after_isolation(&targets, || false, |_| panic!("unsafe detach"));
+        assert_eq!(detached, 0);
+        assert_eq!(detach_after_isolation(&targets, || true, |_| true), 1);
+    }
 
     #[test]
     fn identifies_ksu_and_adb_mounts_deepest_first() {

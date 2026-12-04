@@ -39,6 +39,7 @@ extern "C" fn on_alarm(_: libc::c_int) {
 enum TraceeState {
     PendingExec {
         started: Instant,
+        initial_stop: bool,
     },
     WaitEntry {
         abi: Abi,
@@ -58,7 +59,7 @@ enum TraceeState {
 impl TraceeState {
     fn started(&self) -> Instant {
         match self {
-            Self::PendingExec { started } | Self::Killing { started } => *started,
+            Self::PendingExec { started, .. } | Self::Killing { started } => *started,
             Self::WaitEntry { started, .. } => *started,
             Self::Attaching(s) => s.started,
         }
@@ -67,11 +68,81 @@ impl TraceeState {
     fn is_attaching_or_waiting(&self) -> bool {
         matches!(self, Self::WaitEntry { .. } | Self::Attaching(_))
     }
+
+    fn timeout(&self) -> Duration {
+        match self {
+            Self::WaitEntry { .. } | Self::Attaching(_) => Duration::from_secs(15),
+            Self::PendingExec { .. } => Duration::from_secs(30),
+            Self::Killing { .. } => Duration::from_secs(2),
+        }
+    }
+
+    fn entry_location(&self) -> Option<(Abi, u64)> {
+        match self {
+            Self::WaitEntry { abi, entry, .. } => Some((*abi, *entry)),
+            Self::Attaching(session) => Some((session.abi, session.entry)),
+            _ => None,
+        }
+    }
+}
+
+fn next_alarm(tracked: &BTreeMap<libc::pid_t, TraceeState>, now: Instant) -> u32 {
+    tracked
+        .values()
+        .map(|state| {
+            (state.started() + state.timeout())
+                .saturating_duration_since(now)
+                .as_secs()
+                .clamp(1, 5) as u32
+        })
+        .min()
+        .unwrap_or(0)
+}
+
+fn is_group_stop(signal: i32) -> bool {
+    matches!(
+        signal,
+        libc::SIGSTOP | libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU
+    )
+}
+
+fn entry_breakpoint(signal: i32, event: i32, code: i32, entry: u64, pc: u64) -> bool {
+    signal == libc::SIGTRAP
+        && event == 0
+        && matches!(code, libc::TRAP_BRKPT | libc::SI_KERNEL)
+        && pc == (entry & !1)
+}
+
+fn cleanup_signal(pid: libc::pid_t, signal: i32, event: i32, state: Option<&TraceeState>) -> i32 {
+    if event == PTRACE_EVENT_STOP || (signal == libc::SIGTRAP && event != 0) {
+        return 0;
+    }
+    if signal == libc::SIGTRAP && event == 0 {
+        if let Some((abi, entry)) = state.and_then(TraceeState::entry_location) {
+            let mut info: libc::siginfo_t = unsafe { core::mem::zeroed() };
+            if unsafe {
+                libc::ptrace(
+                    libc::PTRACE_GETSIGINFO,
+                    pid,
+                    core::ptr::null_mut::<libc::c_void>(),
+                    &mut info as *mut libc::siginfo_t,
+                )
+            } == 0
+            {
+                if get_regs(pid, abi).ok().is_some_and(|regs| {
+                    entry_breakpoint(signal, event, info.si_code, entry, regs.pc())
+                }) {
+                    return 0;
+                }
+            }
+        }
+    }
+    signal
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StopStatus {
-    Stopped(i32),
+    Stopped(i32, i32),
     Exited,
     TimedOut,
 }
@@ -239,10 +310,7 @@ fn wait_for_stop(pid: libc::pid_t, timeout: Duration) -> StopStatus {
             if libc::WIFSTOPPED(status) {
                 let sig = libc::WSTOPSIG(status);
                 let event = status >> 16;
-                if event == PTRACE_EVENT_STOP || (sig == libc::SIGTRAP && event != 0) {
-                    return StopStatus::Stopped(0);
-                }
-                return StopStatus::Stopped(sig);
+                return StopStatus::Stopped(sig, event);
             }
             if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
                 return StopStatus::Exited;
@@ -289,7 +357,8 @@ fn wait_for_exit(pid: libc::pid_t, timeout: Duration) -> bool {
 /// Attempts to detach `pid` safely when it is already confirmed stopped with signal `sig`.
 /// Returns `true` if detached cleanly or already exited, `false` if `SIGKILL` was issued
 /// and the caller must track `pid` until exit is confirmed.
-fn detach_stopped_child(pid: libc::pid_t, sig: i32, state: &TraceeState) -> bool {
+fn detach_stopped_child(pid: libc::pid_t, sig: i32, event: i32, state: &TraceeState) -> bool {
+    let sig = cleanup_signal(pid, sig, event, Some(state));
     match state {
         TraceeState::PendingExec { .. } => {
             if ptrace_detach(pid, sig).is_ok() {
@@ -340,8 +409,8 @@ fn release_timed_out_child(pid: libc::pid_t, state: &TraceeState) -> bool {
     let _ = ptrace_interrupt(pid);
     match wait_for_stop(pid, Duration::from_millis(250)) {
         StopStatus::Exited => true,
-        StopStatus::Stopped(sig) => {
-            if detach_stopped_child(pid, sig, state) {
+        StopStatus::Stopped(sig, event) => {
+            if detach_stopped_child(pid, sig, event, state) {
                 true
             } else {
                 wait_for_exit(pid, Duration::from_millis(250))
@@ -377,12 +446,7 @@ fn shutdown_all(parent_pid: libc::pid_t, mut tracked: BTreeMap<libc::pid_t, Trac
                 } else if libc::WIFSTOPPED(status) {
                     let sig = libc::WSTOPSIG(status);
                     let event = status >> 16;
-                    let fwd = if event == PTRACE_EVENT_STOP || (sig == libc::SIGTRAP && event != 0)
-                    {
-                        0
-                    } else {
-                        sig
-                    };
+                    let fwd = cleanup_signal(pid, sig, event, None);
                     parent_stopped_sig = Some(fwd);
                 }
                 continue;
@@ -394,13 +458,8 @@ fn shutdown_all(parent_pid: libc::pid_t, mut tracked: BTreeMap<libc::pid_t, Trac
             if libc::WIFSTOPPED(status) {
                 let sig = libc::WSTOPSIG(status);
                 let event = status >> 16;
-                let fwd = if event == PTRACE_EVENT_STOP || (sig == libc::SIGTRAP && event != 0) {
-                    0
-                } else {
-                    sig
-                };
                 if let Some(state) = tracked.remove(&pid) {
-                    if !detach_stopped_child(pid, fwd, &state) {
+                    if !detach_stopped_child(pid, sig, event, &state) {
                         tracked.insert(
                             pid,
                             TraceeState::Killing {
@@ -409,7 +468,7 @@ fn shutdown_all(parent_pid: libc::pid_t, mut tracked: BTreeMap<libc::pid_t, Trac
                         );
                     }
                 } else {
-                    let _ = ptrace_detach(pid, fwd);
+                    let _ = ptrace_detach(pid, cleanup_signal(pid, sig, event, None));
                 }
             }
         } else if pid == 0 {
@@ -448,16 +507,21 @@ fn shutdown_all(parent_pid: libc::pid_t, mut tracked: BTreeMap<libc::pid_t, Trac
     if let Some(sig) = parent_stopped_sig {
         if ptrace_detach(parent_pid, sig).is_err() {
             let _ = ptrace_interrupt(parent_pid);
-            if let StopStatus::Stopped(retry_sig) =
+            if let StopStatus::Stopped(retry_sig, event) =
                 wait_for_stop(parent_pid, Duration::from_millis(250))
             {
-                let _ = ptrace_detach(parent_pid, retry_sig);
+                let _ = ptrace_detach(
+                    parent_pid,
+                    cleanup_signal(parent_pid, retry_sig, event, None),
+                );
             }
         }
     } else {
         let _ = ptrace_interrupt(parent_pid);
-        if let StopStatus::Stopped(sig) = wait_for_stop(parent_pid, Duration::from_millis(250)) {
-            let _ = ptrace_detach(parent_pid, sig);
+        if let StopStatus::Stopped(sig, event) =
+            wait_for_stop(parent_pid, Duration::from_millis(250))
+        {
+            let _ = ptrace_detach(parent_pid, cleanup_signal(parent_pid, sig, event, None));
         }
     }
 }
@@ -533,16 +597,7 @@ pub fn run_init_tracer(
         if ALARM.swap(false, Ordering::SeqCst) || !tracked.is_empty() {
             let expired: Vec<libc::pid_t> = tracked
                 .iter()
-                .filter(|(_, st)| {
-                    let limit = match st {
-                        TraceeState::WaitEntry { .. } | TraceeState::Attaching(_) => {
-                            Duration::from_secs(15)
-                        }
-                        TraceeState::PendingExec { .. } => Duration::from_secs(30),
-                        TraceeState::Killing { .. } => Duration::from_secs(2),
-                    };
-                    st.started().elapsed() > limit
-                })
+                .filter(|(_, st)| st.started().elapsed() >= st.timeout())
                 .map(|(&pid, _)| pid)
                 .collect();
             for pid in expired {
@@ -563,11 +618,8 @@ pub fn run_init_tracer(
             }
         }
 
-        let has_active = tracked
-            .values()
-            .any(|st| st.is_attaching_or_waiting() || matches!(st, TraceeState::Killing { .. }));
         unsafe {
-            libc::alarm(if has_active { 5 } else { 0 });
+            libc::alarm(next_alarm(&tracked, Instant::now()));
         }
 
         let mut status: libc::c_int = 0;
@@ -609,9 +661,12 @@ pub fn run_init_tracer(
                 if let Ok(child) = ptrace_geteventmsg(parent_pid) {
                     let child_pid = child as libc::pid_t;
                     if child_pid > 0 && child_pid != parent_pid {
-                        tracked.entry(child_pid).or_insert(TraceeState::PendingExec {
-                            started: Instant::now(),
-                        });
+                        tracked
+                            .entry(child_pid)
+                            .or_insert(TraceeState::PendingExec {
+                                started: Instant::now(),
+                                initial_stop: true,
+                            });
                     }
                 }
                 let _ = ptrace_cont(parent_pid, 0);
@@ -647,16 +702,47 @@ pub fn run_init_tracer(
         // (after SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU on an already-active tracee).
         if event == PTRACE_EVENT_STOP {
             match tracked.get(&pid) {
-                Some(TraceeState::WaitEntry { .. } | TraceeState::Attaching(_)) => {
-                    // Group-stop: preserve stop semantics with PTRACE_LISTEN until SIGCONT.
-                    let _ = ptrace_listen(pid);
+                Some(
+                    TraceeState::WaitEntry { .. }
+                    | TraceeState::Attaching(_)
+                    | TraceeState::PendingExec {
+                        initial_stop: false,
+                        ..
+                    },
+                ) => {
+                    let result = if is_group_stop(sig) {
+                        ptrace_listen(pid)
+                    } else {
+                        ptrace_cont(pid, 0)
+                    };
+                    if let Err(error) = result {
+                        if let Some(state) = tracked.remove(&pid) {
+                            if !detach_stopped_child(pid, sig, event, &state) {
+                                tracked.insert(
+                                    pid,
+                                    TraceeState::Killing {
+                                        started: Instant::now(),
+                                    },
+                                );
+                            }
+                        }
+                        send_result(
+                            control.as_raw_fd(),
+                            false,
+                            pid,
+                            &format!("resume failed: {error}"),
+                        );
+                    }
                     continue;
                 }
                 Some(TraceeState::Killing { .. }) => {
                     kill_tracee(pid);
                     continue;
                 }
-                Some(TraceeState::PendingExec { .. }) | None => {
+                Some(TraceeState::PendingExec {
+                    initial_stop: true, ..
+                })
+                | None => {
                     if is_parent_thread(parent_pid, pid) {
                         tracked.remove(&pid);
                         let _ = ptrace_detach(pid, 0);
@@ -664,11 +750,17 @@ pub fn run_init_tracer(
                     }
                     tracked.entry(pid).or_insert(TraceeState::PendingExec {
                         started: Instant::now(),
+                        initial_stop: true,
                     });
                     if ptrace_setoptions(pid, PTRACE_O_TRACEEXEC).is_err() {
                         tracked.remove(&pid);
                         let _ = ptrace_detach(pid, 0);
                         continue;
+                    }
+                    if let Some(TraceeState::PendingExec { initial_stop, .. }) =
+                        tracked.get_mut(&pid)
+                    {
+                        *initial_stop = false;
                     }
                     let _ = ptrace_cont(pid, 0);
                     continue;
@@ -700,15 +792,18 @@ pub fn run_init_tracer(
         }
 
         match tracked.remove(&pid) {
-            Some(TraceeState::PendingExec { started }) => {
-                if sig == libc::SIGSTOP {
-                    let _ = ptrace_setoptions(pid, PTRACE_O_TRACEEXEC);
-                    tracked.insert(pid, TraceeState::PendingExec { started });
-                    let _ = ptrace_cont(pid, 0);
-                } else {
-                    tracked.insert(pid, TraceeState::PendingExec { started });
-                    let _ = ptrace_cont(pid, sig);
-                }
+            Some(TraceeState::PendingExec {
+                started,
+                initial_stop,
+            }) => {
+                tracked.insert(
+                    pid,
+                    TraceeState::PendingExec {
+                        started,
+                        initial_stop,
+                    },
+                );
+                let _ = ptrace_cont(pid, sig);
             }
             Some(TraceeState::Killing { started }) => {
                 kill_tracee(pid);
@@ -862,9 +957,10 @@ pub fn run_init_tracer(
                         pid,
                         TraceeState::PendingExec {
                             started: Instant::now(),
+                            initial_stop: false,
                         },
                     );
-                    let _ = ptrace_cont(pid, if sig == libc::SIGSTOP { 0 } else { sig });
+                    let _ = ptrace_cont(pid, sig);
                 } else {
                     let _ = ptrace_detach(pid, 0);
                 }
@@ -919,4 +1015,70 @@ fn handle_exec(
         token,
         started: Instant::now(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_suppresses_owned_breakpoints_but_preserves_user_signals() {
+        assert!(entry_breakpoint(
+            libc::SIGTRAP,
+            0,
+            libc::TRAP_BRKPT,
+            0x1001,
+            0x1000
+        ));
+        assert!(entry_breakpoint(
+            libc::SIGTRAP,
+            0,
+            libc::SI_KERNEL,
+            0x1000,
+            0x1000
+        ));
+        assert!(!entry_breakpoint(
+            libc::SIGTRAP,
+            0,
+            libc::SI_USER,
+            0x1000,
+            0x1000
+        ));
+        assert!(!entry_breakpoint(
+            libc::SIGTRAP,
+            0,
+            libc::TRAP_BRKPT,
+            0x1000,
+            0x2000
+        ));
+        assert_eq!(cleanup_signal(0, libc::SIGTRAP, PTRACE_EVENT_STOP, None), 0);
+        assert_eq!(cleanup_signal(0, libc::SIGUSR1, 0, None), libc::SIGUSR1);
+        assert_eq!(cleanup_signal(0, libc::SIGSTOP, 0, None), libc::SIGSTOP);
+        assert_eq!(cleanup_signal(0, libc::SIGTRAP, 0, None), libc::SIGTRAP);
+    }
+
+    #[test]
+    fn resume_notifications_are_not_treated_as_group_stops() {
+        for signal in [libc::SIGSTOP, libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
+            assert!(is_group_stop(signal));
+        }
+        assert!(!is_group_stop(libc::SIGTRAP));
+        assert!(!is_group_stop(libc::SIGCONT));
+    }
+
+    #[test]
+    fn a_lone_pending_exec_always_schedules_a_deadline_wakeup() {
+        let now = Instant::now();
+        let mut tracked = BTreeMap::new();
+        assert_eq!(next_alarm(&tracked, now), 0);
+        tracked.insert(
+            7,
+            TraceeState::PendingExec {
+                started: now,
+                initial_stop: false,
+            },
+        );
+        assert_eq!(next_alarm(&tracked, now), 5);
+        assert_eq!(next_alarm(&tracked, now + Duration::from_secs(31)), 1);
+    }
 }

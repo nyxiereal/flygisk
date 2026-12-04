@@ -1,5 +1,6 @@
 use crate::mount;
-use std::io;
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -109,6 +110,7 @@ pub(crate) fn run(
     let mut child = loop {
         match Command::new(binary)
             .args(args)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -127,30 +129,108 @@ pub(crate) fn run(
             Err(error) => return Err(error),
         }
     };
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            result => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(result.err().unwrap_or_else(|| {
-                    io::Error::new(io::ErrorKind::TimedOut, "root-manager command timed out")
-                }));
+    let result = (|| {
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return Err(io::Error::last_os_error());
             }
         }
+        let mut output = Vec::new();
+        let mut errors = Vec::new();
+        let mut stdout_done = false;
+        let mut stderr_done = false;
+        loop {
+            let status = child.try_wait()?;
+            if !stdout_done {
+                stdout_done = read_output(&mut stdout, &mut output)?;
+            }
+            if !stderr_done {
+                stderr_done = read_output(&mut stderr, &mut errors)?;
+            }
+            if let Some(status) = status.filter(|_| stdout_done && stderr_done) {
+                if status.success() {
+                    return Ok(String::from_utf8_lossy(&output).into_owned());
+                }
+                let detail: String = String::from_utf8_lossy(&errors)
+                    .trim()
+                    .chars()
+                    .take(512)
+                    .collect();
+                return Err(io::Error::other(if detail.is_empty() {
+                    format!("{} exited with {status}", binary.display())
+                } else {
+                    detail
+                }));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "root-manager command timed out",
+                ));
+            }
+            let mut polls = [
+                libc::pollfd {
+                    fd: if stdout_done { -1 } else { stdout.as_raw_fd() },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: if stderr_done { -1 } else { stderr.as_raw_fd() },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            if unsafe {
+                libc::poll(
+                    polls.as_mut_ptr(),
+                    polls.len() as _,
+                    remaining.as_millis().min(10) as _,
+                )
+            } < 0
+            {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
-        let detail: String = detail.trim().chars().take(512).collect();
-        return Err(io::Error::other(if detail.is_empty() {
-            format!("{} exited with {}", binary.display(), output.status)
-        } else {
-            detail
-        }));
+    result
+}
+
+fn read_output(reader: &mut impl Read, output: &mut Vec<u8>) -> io::Result<bool> {
+    let mut buffer = [0u8; 8192];
+    match reader.read(&mut buffer) {
+        Ok(0) => Ok(true),
+        Ok(count) => {
+            if output.len() + count > 1024 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "root-manager output exceeds 1 MiB",
+                ));
+            }
+            output.extend_from_slice(&buffer[..count]);
+            Ok(false)
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]
@@ -268,6 +348,45 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn both_output_pipes_are_drained_while_the_command_runs() {
+        let temp = Temp::new();
+        temp.cli("head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2");
+        let output = run(
+            &temp.0.join("modules/nomount/bin/nm"),
+            &[],
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(output.len(), 131072);
+    }
+
+    #[test]
+    fn inherited_output_pipes_still_obey_the_deadline() {
+        let temp = Temp::new();
+        temp.cli("sleep 1 &\nexit 0");
+        let error = run(
+            &temp.0.join("modules/nomount/bin/nm"),
+            &[],
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn excessive_output_is_rejected_without_unbounded_allocation() {
+        let temp = Temp::new();
+        temp.cli("head -c 1048577 /dev/zero");
+        let error = run(
+            &temp.0.join("modules/nomount/bin/nm"),
+            &[],
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

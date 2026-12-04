@@ -234,7 +234,7 @@ static void check_exempt_fd([[maybe_unused]] int directory) {
 static jint probe_original(JNIEnv *, jclass) { return 47; }
 static jint probe_replacement(JNIEnv *, jclass) {
     asm volatile("" ::: "memory");
-    return 47;
+    return 83;
 }
 
 static void check_missing_class() {
@@ -257,19 +257,22 @@ static jint probe_check(JNIEnv *env, jclass cls) {
     JNINativeMethod request{const_cast<char *>("value"), const_cast<char *>("()I"), reinterpret_cast<void *>(probe_replacement)};
     state.api->hook_jni(env, PROBE_CLASS, &request, 1);
     bool hook_exception = consume_exception(env);
+    jmethodID method = env->GetStaticMethodID(cls, "value", "()I");
+    bool method_exception = consume_exception(env);
+    int replacement_value = method && !method_exception ? env->CallStaticIntMethod(cls, method) : -1;
+    bool replacement_exception = consume_exception(env);
     JNINativeMethod restore{const_cast<char *>("value"), const_cast<char *>("()I"), reinterpret_cast<void *>(probe_original)};
     int restore_result = env->RegisterNatives(cls, &restore, 1);
     bool restore_exception = consume_exception(env);
     bool restored = restore_result == 0 && !restore_exception;
     if (!restored) state.safe_unload = false;
-    jmethodID method = env->GetStaticMethodID(cls, "value", "()I");
-    bool method_exception = consume_exception(env);
     int value = method && !method_exception && restored ? env->CallStaticIntMethod(cls, method) : -1;
     bool value_exception = consume_exception(env);
     bool original = request.fnPtr == reinterpret_cast<void *>(probe_original);
-    bool pass = original && restored && value == 47 && !hook_exception && !value_exception;
-    event("jni_owned", "\"available\":%s,\"original_match\":%s,\"restored\":%s,\"value\":%d,\"pass\":%s",
-        request.fnPtr ? "true" : "false", original ? "true" : "false", restored ? "true" : "false", value, pass ? "true" : "false");
+    bool pass = original && restored && replacement_value == 83 && value == 47
+        && !hook_exception && !method_exception && !replacement_exception && !value_exception;
+    event("jni_owned", "\"available\":%s,\"original_match\":%s,\"restored\":%s,\"replacement_value\":%d,\"value\":%d,\"pass\":%s",
+        request.fnPtr ? "true" : "false", original ? "true" : "false", restored ? "true" : "false", replacement_value, value, pass ? "true" : "false");
     return pass;
 }
 

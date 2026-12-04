@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
-use std::process::Command;
+use std::time::Duration;
 
 // KernelSU v3.1.0 kernel/supercalls.h uses _IOC with a zero size field.
 const GET_INFO: u32 = 0x8000_4b02;
@@ -200,14 +200,18 @@ impl KsuState {
     }
 
     pub fn add_try_umount(&self, path: &Path) -> io::Result<()> {
+        self.add_try_umount_owned(path).map(|_| ())
+    }
+
+    pub(crate) fn add_try_umount_owned(&self, path: &Path) -> io::Result<bool> {
         self.change_try_umount(path, 1)
     }
 
     pub fn del_try_umount(&self, path: &Path) -> io::Result<()> {
-        self.change_try_umount(path, 2)
+        self.change_try_umount(path, 2).map(|_| ())
     }
 
-    fn change_try_umount(&self, path: &Path, mode: u8) -> io::Result<()> {
+    fn change_try_umount(&self, path: &Path, mode: u8) -> io::Result<bool> {
         use std::os::unix::ffi::OsStrExt;
         let cpath = CString::new(path.as_os_str().as_bytes())?;
         if let Some(fd) = &self.driver {
@@ -218,12 +222,12 @@ impl KsuState {
                 padding: [0; 3],
             };
             match ioctl(fd, ADD_TRY_UMOUNT, &mut cmd) {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(true),
                 Err(err)
                     if (mode == 1 && err.raw_os_error() == Some(libc::EEXIST))
                         || (mode == 2 && err.raw_os_error() == Some(libc::ENOENT)) =>
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
                 Err(_) => {}
             }
@@ -237,20 +241,20 @@ impl KsuState {
             if mode == 1 { "add" } else { "del" },
             path,
         ]) {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(true),
             Err(err)
                 if mode == 1
                     && (err.to_string().contains("File exists")
                         || err.to_string().contains("os error 17")) =>
             {
-                Ok(())
+                Ok(false)
             }
             Err(err)
                 if mode == 2
                     && (err.to_string().contains("No such file")
                         || err.to_string().contains("os error 2")) =>
             {
-                Ok(())
+                Ok(false)
             }
             Err(err) => Err(err),
         }
@@ -331,17 +335,10 @@ fn open_driver() -> Option<OwnedFd> {
 }
 
 pub fn run_ksud(args: &[&str]) -> io::Result<String> {
+    let args: Vec<_> = args.iter().map(std::ffi::OsStr::new).collect();
     for path in ["/data/adb/ksud", "/data/adb/ksu/bin/ksud"] {
-        match Command::new(path).args(args).output() {
-            Ok(output) if output.status.success() => {
-                return Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-            }
-            Ok(output) => {
-                return Err(io::Error::other(format!(
-                    "ksud: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                )))
-            }
+        match crate::nomount::run(Path::new(path), &args, Duration::from_secs(1)) {
+            Ok(output) => return Ok(output),
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         }

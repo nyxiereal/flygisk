@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+Fix re-entrant JNI state access, PLT call ownership and target lifetime,
+permission restoration, partial initialization rollback, and native inline
+unhook ownership. JNI fixtures now verify replacement execution before restore.
+Normalize Android ARM64 pointer tags for mapping checks while retaining the
+original tagged pointers for memory access.
+Retain FD-loaded PLT targets through a verified unique SONAME when their path
+cannot be reopened. Preserve FD exemptions after direct-specialization cleanup.
+
+Require mount propagation isolation before detach, preserve existing mount
+registrations during rollback, bound root-manager output and deadlines, and
+publish root-policy refreshes only after complete validation. Health checks
+retry transient control failures while the recorded daemon remains alive.
+
+Fix init-tracer cleanup signals, stop/resume handling, pending-exec wakeups,
+and ARM32 wire-string bounds. Reject Android 10 at installation and runtime.
+Reject unsupported specialization argument changes with diagnostics while
+preserving callbacks that leave those arguments unchanged.
+
 ## v0.2.0
 
 Zygisk modules can use APIs 1 through 5, including the legacy argument layouts

@@ -6,6 +6,49 @@ KernelSU 32308, SELinux enforcing, and kernel
 This device has both ARM Zygotes. Flygisk's original configuration and enabled
 Vector installation are preserved.
 
+## Runtime safety audit
+
+The audit repairs cover runtime borrow lifetimes, synchronous native PLT calls,
+thread-owned PLT queues, loader lifetime and permission restoration, transactional
+initialization, and inline-hook handle ownership. They also cover mount isolation
+and registration rollback, root-manager deadlines and policy refresh, daemon
+health retries, init-tracer signals and deadlines, and ARM32 wire-string bounds.
+
+Phone tests exposed an additional Android ARM64 pointer-tag issue in mapping
+checks. Those checks now compare untagged addresses while preserving the original
+pointers for memory access. The existing heap-backed JNI fixtures remain in use.
+
+Android 11 is now the minimum supported version. System-server and fallback
+fork callbacks reject scalar and object-handle replacement. Direct specialization
+and supported app deferral retain argument forwarding. Direct FD exemptions do
+not need an ignore-array update because Android has already completed its FD
+sweep. Fork fallback exemptions remain unsupported.
+
+After these repairs, all 131 host Rust tests and 15 Python tests passed. All
+workspace test binaries compiled for both Android ABIs, and 130 Rust tests
+passed on the phone in each ABI. Clippy completed with warnings.
+
+The installed revision passed the unchanged API 1 through 5 fixtures in both
+ABIs. JNI replacement returned `83` before restoration and `47` afterward.
+PLT commit and restoration, direct-path FD survival, root companion echoes,
+and Vector's Java hook passed. Both native executable probes exited zero with
+mask `2047`, including concurrent PLT calls, independent ELF loads, and nearby
+inline hooks. Enabling the tracer with only owned executable declarations
+attached it to init; disabling it returned init's `TracerPid` to zero.
+Terminating each verified Zygisk companion and repeating the app checks
+recovered both companions with new PIDs and passing results.
+
+After cleanup, the package booted in one attempt with zero failures, both
+Zygotes and companions ready, and only the original Vector Zygisk module.
+All 53 installed package files matched the built ZIP. The original configuration
+bytes were restored, the temporary modules and APKs were removed, and init's
+`TracerPid` was zero with no native targets configured.
+
+Signal-delivery races, failed mount propagation, permission-restoration failure,
+and stalled root-manager processes have regression coverage rather than live
+fault injection on the phone. This audit does not establish support on other
+Android releases or root managers.
+
 ## Zygisk and Vector
 
 The seven Rust ABI tests also passed when executed directly on the Redmi in

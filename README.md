@@ -13,9 +13,10 @@ See [runtime validation](docs/runtime-validation.md) for the Redmi results and
 the platforms that still need hardware testing.
 
 Native API v4 is available through the root-only `native-run` launcher for
-module-owned executables. Automatic attachment to init services and HyperOS
-runtime callbacks are not implemented. See the [native host guide](crates/native-host/README.md)
-for module declarations and API behavior.
+module-owned executables and opt-in automatic init attachment (`init_attach=1`)
+for services declared in `zn_modules.txt`. HyperOS runtime callbacks are not
+implemented. See the [native host guide](crates/native-host/README.md) for
+module declarations and API behavior.
 
 ## Mounting
 

@@ -7,3 +7,5 @@ license.workspace = true
 [dependencies]
 libc.workspace = true
 flygisk-abi = { path = "../flygisk-abi" }
+flygisk-native-common = { path = "../native-common" }
+flygisk-plt = { path = "../flygisk-plt" }

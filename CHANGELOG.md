@@ -12,10 +12,11 @@ connect, and disables Flygisk when a ready daemon is lost. Companion processes
 can reconnect within a bounded restart budget. The WebUI shows root-manager
 and boot-protection status.
 
-Native API v4 runs in explicitly launched module-owned services. It includes
-symbol lookup, PLT hooks, inline hooks with restoration, and companion IPC.
-This launcher does not attach to existing init services. HyperOS runtime
-callbacks remain unsupported.
+Native API v4 runs in explicitly launched module-owned services (`native-run`)
+and in init-spawned services when opt-in `init_attach=1` is enabled and an
+enabled module declares `zn_modules.txt` targets. It includes symbol lookup,
+PLT hooks, inline hooks with restoration, and root-brokered companion IPC for
+non-root init services. HyperOS runtime callbacks remain unsupported.
 
 Builds discover the Android NDK through standard environment variables and SDK
 paths. Versioned install ZIPs include licenses, SHA-256 files, and KernelSU

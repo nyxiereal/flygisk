@@ -8,8 +8,17 @@ if ! "$FLYGISK_BIN" boot begin >/dev/null 2>&1; then
 fi
 
 # Keep libraries labeled as system_lib_file for Enforcing SELinux.
-[ -f "$MODDIR/system/lib64/libflygisk.so" ] && chcon u:object_r:system_lib_file:s0 "$MODDIR/system/lib64/libflygisk.so" 2>/dev/null
-[ -f "$MODDIR/system/lib/libflygisk.so" ] && chcon u:object_r:system_lib_file:s0 "$MODDIR/system/lib/libflygisk.so" 2>/dev/null
+for lib in \
+    "$MODDIR/system/lib64/libflygisk.so" \
+    "$MODDIR/system/lib/libflygisk.so" \
+    "$MODDIR/lib64/libflygisk_native.so" \
+    "$MODDIR/lib64/libshadowhook.so" \
+    "$MODDIR/lib64/libshadowhook_nothing.so" \
+    "$MODDIR/lib/libflygisk_native.so" \
+    "$MODDIR/lib/libshadowhook.so" \
+    "$MODDIR/lib/libshadowhook_nothing.so"; do
+    [ -f "$lib" ] && chcon u:object_r:system_lib_file:s0 "$lib" 2>/dev/null
+done
 
 # Run fallback module mount only when no other metamodule handles mounting.
 if ! MOUNT_OUTPUT=$("$MODDIR/bin/flygiskd" mount 2>&1); then

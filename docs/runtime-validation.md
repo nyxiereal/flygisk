@@ -63,8 +63,31 @@ an executable outside the modules directory, a symlink outside that directory,
 setuid executables, and library parent traversal. With the fixture disabled,
 both executables ran without loading its native module.
 
-This is an explicit root launcher for module-owned services. It does not
-attach to existing processes or implement automatic init-service injection.
+This is an explicit root launcher for module-owned services.
+
+## Automatic init attachment
+
+With `init_attach=1` enabled, `flygiskd` runs `init-tracer` attached to PID 1
+(`init`) when enabled modules declare `zn_modules.txt` targets. On the Redmi
+(Android 14, kernel 4.19.275, KernelSU 32308, SELinux Enforcing), the temporary
+[init attachment probe](../tests/native-host/init_module.cpp) passed all eight
+Native API v4 checks (`mask: 255`) across both ABIs in non-root, SELinux-confined
+init services:
+
+- Boot-time ARM32 attachment to `/system/bin/drmserver` (UID 1019 `drm`,
+  `companion_uid: 0`, `mask: 255`) completed during startup alongside clean boot
+  guard readiness in one attempt with zero failures.
+- On-demand ARM64 attachment to `/system/bin/rss_hwm_reset` (UID 9999 `nobody`,
+  `companion_uid: 0`, `mask: 255`) and on-demand ARM32 restart of
+  `/system/bin/drmserver` (`companion_uid: 0`, `mask: 255`) passed with
+  `init_attached_count: 3` and `init_failed_count: 0`.
+- Disabling `init_attach` stopped `init-tracer`, returned `/proc/1/status`
+  `TracerPid` to `0`, and prevented attachment on subsequent service starts.
+- Both ARM64 and ARM32 `native-run` probes continued to exit 0 with `mask: 255`,
+  `argv_literal: true`, and `pass: true`.
+
+All temporary init-attachment fixtures and report files were removed, and the
+original `config.conf` (`init_attach=0` default) was restored.
 
 ## Platform limits
 

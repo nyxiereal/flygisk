@@ -1,12 +1,28 @@
-# Explicit native host
+# Native host
 
-`flygiskd native-run /absolute/module/executable [args...]` loads configured
-libraries from enabled modules into a new, explicitly chosen native service.
-The executable must belong to a real module directly below `/data/adb/modules`.
-The host calls `onModuleLoaded` after dynamic dependencies are loaded and before
-`main`. It does not attach to running processes, watch init, or automatically
-launch or modify system services. It provides no HyperOS callbacks. `getRuntime`
-returns null because this route has no supported runtime-specific interface.
+Flygisk provides Native API v4 in two modes:
+
+1. Automatic init attachment (opt-in via `flygiskd ctl config-set init_attach 1`,
+   disabled by default): when `init_attach` is enabled and at least one enabled
+   module declares targets in `zn_modules.txt`, `flygiskd` runs a separate
+   `init-tracer` process attached to PID 1 (`init`) via `PTRACE_SEIZE`. Matching
+   services spawned by `init` pause at `AT_ENTRY` after the dynamic linker
+   finishes loading dependencies and before `main`, receive open
+   `system_lib_file`-labeled descriptors over a root-authenticated Unix socket
+   (with live per-domain SELinux policy rules applied strictly for each matched
+   service domain), load `libflygisk_native.so` and matching module libraries,
+   and invoke `onModuleLoaded`. Companion connections from non-root or
+   SELinux-confined init services are brokered through `flygiskd` to root
+   `native-companion` subprocesses. When `init_attach` is disabled or no enabled
+   module declares `zn_modules.txt` targets, `init-tracer` stays stopped and PID 1
+   is not traced.
+2. Explicit launch: `flygiskd native-run /absolute/module/executable [args...]`
+   loads configured libraries from enabled modules into a new, explicitly chosen
+   module-owned executable directly below `/data/adb/modules`.
+
+Both routes call `onModuleLoaded` after dynamic dependencies are loaded and
+before `main`. Flygisk provides no HyperOS callbacks; `getRuntime` returns null
+because no HyperOS runtime interface is available.
 
 The native host is separate from the ART/Zygisk library. The implementation uses
 our own Rust declarations of the functional

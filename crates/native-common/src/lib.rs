@@ -15,6 +15,11 @@ pub const MAX_MODULES: usize = 64;
 pub const BOOTSTRAP_ENV: &str = "FLYGISK_NATIVE_BOOTSTRAP_FD";
 pub const ROLE_HOST: u8 = 1;
 pub const ROLE_COMPANION: u8 = 2;
+pub const ROLE_INIT_HOST: u8 = 3;
+pub const NATIVE_INIT_TOKEN_LEN: usize = 32;
+pub const NATIVE_OP_BOOTSTRAP: u8 = 1;
+pub const NATIVE_OP_CONNECT_COMPANION: u8 = 2;
+pub const NATIVE_OP_DONE: u8 = 3;
 
 #[repr(C)]
 pub struct NativeApi {
@@ -241,6 +246,216 @@ pub fn parse_manifest(text: &str) -> io::Result<Vec<(String, String)>> {
     Ok(entries)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InitManifestIndex {
+    pub names: BTreeSet<String>,
+    pub paths: BTreeSet<PathBuf>,
+}
+
+impl InitManifestIndex {
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty() && self.paths.is_empty()
+    }
+
+    pub fn count(&self) -> usize {
+        self.names.len() + self.paths.len()
+    }
+
+    pub fn matches_executable(&self, executable: &Path) -> bool {
+        if self.paths.contains(executable) {
+            return true;
+        }
+        executable
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| self.names.contains(name))
+    }
+}
+
+pub fn collect_init_rules(
+    modules_root: &Path,
+    disabled: &[String],
+) -> io::Result<(InitManifestIndex, Vec<String>)> {
+    let modules_root = match fs::canonicalize(modules_root) {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((InitManifestIndex::default(), Vec::new()));
+        }
+        Err(error) => return Err(error),
+    };
+    let mut directories = Vec::new();
+    for (index, entry) in fs::read_dir(&modules_root)?.take(1025).enumerate() {
+        let entry = entry?;
+        if index >= 1024 {
+            return Err(invalid("too many module directories"));
+        }
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        directories.push(entry.path());
+    }
+    directories.sort();
+    let mut index = InitManifestIndex::default();
+    let mut warnings = Vec::new();
+    for root in directories {
+        let Some(id) = root.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            || id == "."
+            || id == ".."
+            || disabled.iter().any(|s| s == id)
+            || !enabled(&root)
+        {
+            continue;
+        }
+        let Ok(canonical) = fs::canonicalize(&root) else {
+            continue;
+        };
+        if canonical.parent() != Some(modules_root.as_path()) {
+            warnings.push(format!("{id}: module directory escapes modules root"));
+            continue;
+        }
+        let manifest = canonical.join("zn_modules.txt");
+        if !marker(&manifest) {
+            continue;
+        }
+        let entries = (|| -> io::Result<Vec<(String, String)>> {
+            let manifest = canonical_file(&manifest, false)?;
+            if !manifest.starts_with(&canonical) {
+                return Err(invalid("native manifest escapes module"));
+            }
+            let content = String::from_utf8(read_bounded(&manifest, MAX_BYTES)?)
+                .map_err(|_| invalid("native manifest is not UTF-8"))?;
+            parse_manifest(&content)
+        })();
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(error) => {
+                warnings.push(format!("{id}: {error}"));
+                continue;
+            }
+        };
+        for (selector, _) in entries {
+            if let Some(path) = selector.strip_prefix("path=") {
+                index.paths.insert(PathBuf::from(path));
+                if let Ok(resolved) = fs::canonicalize(path) {
+                    index.paths.insert(resolved);
+                }
+            } else if let Some(name) = selector.strip_prefix("name=") {
+                index.names.insert(name.to_owned());
+            }
+        }
+    }
+    Ok((index, warnings))
+}
+
+pub fn select_modules_for_init(
+    modules_root: &Path,
+    executable: &Path,
+    disabled: &[String],
+) -> io::Result<(Vec<PathBuf>, Vec<String>)> {
+    let modules_root = fs::canonicalize(modules_root)?;
+    let mut directories = Vec::new();
+    for (index, entry) in fs::read_dir(&modules_root)?.take(1025).enumerate() {
+        let entry = entry?;
+        if index >= 1024 {
+            return Err(invalid("too many module directories"));
+        }
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        directories.push(entry.path());
+    }
+    directories.sort();
+    let identity = elf_identity(executable, true)?;
+    let mut libraries = BTreeSet::new();
+    let mut warnings = Vec::new();
+    for root in directories {
+        let Some(id) = root.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            || id == "."
+            || id == ".."
+            || disabled.iter().any(|s| s == id)
+            || !enabled(&root)
+        {
+            continue;
+        }
+        let Ok(canonical) = fs::canonicalize(&root) else {
+            continue;
+        };
+        if canonical.parent() != Some(modules_root.as_path()) {
+            warnings.push(format!("{id}: module directory escapes modules root"));
+            continue;
+        }
+        let manifest = canonical.join("zn_modules.txt");
+        if !marker(&manifest) {
+            continue;
+        }
+        let entries = (|| -> io::Result<Vec<(String, String)>> {
+            let manifest = canonical_file(&manifest, false)?;
+            if !manifest.starts_with(&canonical) {
+                return Err(invalid("native manifest escapes module"));
+            }
+            let content = String::from_utf8(read_bounded(&manifest, MAX_BYTES)?)
+                .map_err(|_| invalid("native manifest is not UTF-8"))?;
+            parse_manifest(&content)
+        })();
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(error) => {
+                warnings.push(format!("{id}: {error}"));
+                continue;
+            }
+        };
+        for (selector, library) in entries {
+            let matches = if let Some(path) = selector.strip_prefix("path=") {
+                Path::new(path) == executable
+                    || fs::canonicalize(path).ok().is_some_and(|p| p == executable)
+            } else {
+                executable.file_name().and_then(|s| s.to_str()) == selector.strip_prefix("name=")
+            };
+            if !matches {
+                continue;
+            }
+            let library = match module_library(&canonical, Path::new(&library)) {
+                Ok(path) => path,
+                Err(error) => {
+                    warnings.push(format!("{id}: {error}"));
+                    continue;
+                }
+            };
+            match elf_identity(&library, false) {
+                Ok(lib_identity) if lib_identity == identity => {}
+                Ok((2, 183)) | Ok((1, 40)) => {
+                    // Multi-ABI zn_modules.txt manifests may list both ARM64 and ARM32 entries.
+                    continue;
+                }
+                Ok(_) => {
+                    warnings.push(format!("{id}: unsupported ELF architecture for {}", library.display()));
+                    continue;
+                }
+                Err(error) => {
+                    warnings.push(format!("{id}: {error}"));
+                    continue;
+                }
+            }
+            if libraries.len() >= MAX_MODULES && !libraries.contains(&library) {
+                warnings.push(format!("{id}: native module limit ({MAX_MODULES}) reached"));
+                break;
+            }
+            libraries.insert(library);
+        }
+    }
+    Ok((libraries.into_iter().collect(), warnings))
+}
+
 pub fn select_modules(
     modules_root: &Path,
     executable: &Path,
@@ -404,7 +619,7 @@ impl Bootstrap {
             return Err(invalid("invalid native bootstrap magic or size"));
         }
         let role = take::<1>(&mut bytes)?[0];
-        if !matches!(role, ROLE_HOST | ROLE_COMPANION) {
+        if !matches!(role, ROLE_HOST | ROLE_COMPANION | ROLE_INIT_HOST) {
             return Err(invalid("invalid native bootstrap role"));
         }
         let control_fd = i32::from_le_bytes(take(&mut bytes)?);
@@ -416,7 +631,7 @@ impl Bootstrap {
         let count = u32::from_le_bytes(take(&mut bytes)?) as usize;
         if count > MAX_MODULES
             || role == ROLE_COMPANION && (count != 1 || !(3..=1_048_576).contains(&control_fd))
-            || role == ROLE_HOST && control_fd != -1
+            || matches!(role, ROLE_HOST | ROLE_INIT_HOST) && control_fd != -1
         {
             return Err(invalid("invalid bootstrap descriptor or module count"));
         }
@@ -463,10 +678,29 @@ impl Bootstrap {
     }
 
     pub fn validate(&self, role: u8) -> io::Result<()> {
-        require_root()?;
         if self.role != role {
             return Err(invalid("native bootstrap role mismatch"));
         }
+        if role == ROLE_INIT_HOST {
+            let metadata = fs::metadata("/proc/self/exe")?;
+            if metadata.dev() != self.executable_dev || metadata.ino() != self.executable_ino {
+                return Err(invalid("native executable identity mismatch"));
+            }
+            for module in &self.modules {
+                let mut st: libc::stat = unsafe { core::mem::zeroed() };
+                if unsafe { libc::fstat(module.fd, &mut st) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32
+                    || st.st_dev as u64 != module.dev
+                    || st.st_ino as u64 != module.ino
+                {
+                    return Err(invalid("native library descriptor identity mismatch"));
+                }
+            }
+            return Ok(());
+        }
+        require_root()?;
         let current = fs::canonicalize("/proc/self/exe")?;
         let metadata = fs::metadata(&current)?;
         if current != self.executable
@@ -807,7 +1041,9 @@ mod tests {
     #[test]
     fn bootstrap_rejects_wrong_role_count_and_oversized_input() {
         let mut data = bootstrap();
-        data.role = 3;
+        data.role = ROLE_INIT_HOST;
+        assert_eq!(Bootstrap::decode(&data.encode().unwrap()).unwrap(), data);
+        data.role = 4;
         assert!(Bootstrap::decode(&data.encode().unwrap()).is_err());
         data.role = ROLE_COMPANION;
         data.control_fd = -1;
@@ -815,6 +1051,33 @@ mod tests {
         data.control_fd = 1_048_577;
         assert!(Bootstrap::decode(&data.encode().unwrap()).is_err());
         assert!(Bootstrap::decode(&vec![0; MAX_BYTES + 1]).is_err());
+    }
+    #[test]
+    fn init_manifest_index_collects_enabled_rules_and_skips_malformed_modules() {
+        let temp = Temp::new();
+        let modules = temp.0.join("modules");
+        let good = modules.join("good");
+        let bad = modules.join("bad");
+        let disabled = modules.join("off");
+        fs::create_dir_all(&good).unwrap();
+        fs::create_dir_all(&bad).unwrap();
+        fs::create_dir_all(&disabled).unwrap();
+        fs::write(
+            good.join("zn_modules.txt"),
+            "name=rss_hwm_reset lib64.so\npath=/system/bin/drmserver lib32.so\n",
+        )
+        .unwrap();
+        fs::write(bad.join("zn_modules.txt"), "invalid-line\n").unwrap();
+        fs::write(disabled.join("zn_modules.txt"), "name=ignored lib.so\n").unwrap();
+        fs::write(disabled.join("disable"), b"").unwrap();
+        let (index, warnings) = collect_init_rules(&modules, &[]).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(index.matches_executable(Path::new("/system/bin/rss_hwm_reset")));
+        assert!(index.matches_executable(Path::new("/system/bin/drmserver")));
+        assert!(!index.matches_executable(Path::new("/system/bin/ignored")));
+        assert!(!index.matches_executable(Path::new("/system/bin/other")));
+        let (filtered, _) = collect_init_rules(&modules, &["good".into()]).unwrap();
+        assert!(filtered.is_empty());
     }
     #[test]
     fn bootstrap_fd_is_immutable_and_nonroot_owner_is_rejected() {

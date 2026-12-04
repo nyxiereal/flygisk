@@ -49,6 +49,10 @@ pub struct State {
     pub server_specialized: u64,
     pub apps_self_unloaded: u64,
     pub apps_umounted: u64,
+    pub init_tracer_active: bool,
+    pub init_targets_configured: usize,
+    pub init_attached_count: u64,
+    pub init_failed_count: u64,
 }
 
 fn load_config(path: &Path) -> io::Result<FlygiskConfig> {
@@ -80,6 +84,10 @@ impl State {
             server_specialized: 0,
             apps_self_unloaded: 0,
             apps_umounted: 0,
+            init_tracer_active: false,
+            init_targets_configured: 0,
+            init_attached_count: 0,
+            init_failed_count: 0,
         })
     }
 
@@ -203,7 +211,7 @@ impl State {
                     ("zygisk_api_max", "5".into()),
                     ("native_host_api", "4".into()),
                     ("native_launcher", "true".into()),
-                    ("native_init_api", "false".into()),
+                    ("native_init_api", "true".into()),
                     ("hyperos_runtime", "false".into()),
                 ]),
             ),
@@ -296,6 +304,14 @@ impl State {
             ("server_specialized", self.server_specialized.to_string()),
             ("apps_self_unloaded", self.apps_self_unloaded.to_string()),
             ("apps_umounted", self.apps_umounted.to_string()),
+            ("init_attach_enabled", self.config.init_attach.to_string()),
+            ("init_tracer_active", self.init_tracer_active.to_string()),
+            (
+                "init_targets_configured",
+                self.init_targets_configured.to_string(),
+            ),
+            ("init_attached_count", self.init_attached_count.to_string()),
+            ("init_failed_count", self.init_failed_count.to_string()),
             (
                 "ksu_umount_enabled",
                 self.ksu.ksu_version().is_some().to_string(),
@@ -439,6 +455,7 @@ pub fn set_config(config: &mut FlygiskConfig, key: &str, value: &str) -> io::Res
         "restore_jni" => &mut config.restore_jni,
         "strict_umount" => &mut config.strict_umount,
         "auto_mount_fallback" => &mut config.auto_mount_fallback,
+        "init_attach" => &mut config.init_attach,
         "debug_log" => &mut config.debug_log,
         _ => return Err(input("unknown configuration key")),
     };
@@ -461,6 +478,7 @@ pub fn config_json(config: &FlygiskConfig) -> String {
             "auto_mount_fallback",
             config.auto_mount_fallback.to_string(),
         ),
+        ("init_attach", config.init_attach.to_string()),
         ("debug_log", config.debug_log.to_string()),
         (
             "disabled_modules",

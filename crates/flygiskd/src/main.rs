@@ -2,6 +2,7 @@ mod boot;
 mod companion;
 mod control;
 mod daemon;
+mod init_attach;
 mod json;
 mod modules;
 
@@ -33,6 +34,28 @@ fn run() -> io::Result<Option<String>> {
         }
         Some("native-run") => { flygisk_native_launcher::native_run(&args[1..])?; Ok(None) }
         Some("native-companion") => { flygisk_native_launcher::native_companion(&args[1..])?; Ok(None) }
+        Some("init-tracer") => {
+            if args.len() != 5 || args[1] != "--control-fd" || args[3] != "--parent-pid" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "usage: flygiskd init-tracer --control-fd N --parent-pid PID",
+                ));
+            }
+            let control_fd: i32 = args[2]
+                .parse()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid control fd"))?;
+            let parent_pid: i32 = args[4]
+                .parse()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid parent pid"))?;
+            flygisk_native_common::require_root()?;
+            flygisk_ptracer::init_attach::run_init_tracer(
+                parent_pid,
+                control_fd,
+                Path::new(MODULES_ROOT),
+                Path::new(CONFIG_PATH),
+            )?;
+            Ok(None)
+        }
         Some("ctl") => daemon::ctl(&args[1..]).map(Some),
         Some("boot") => boot::command(&args[1..]).map(Some),
         Some("mount") => {

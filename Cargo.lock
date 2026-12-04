@@ -107,6 +107,8 @@ name = "flygisk-ptracer"
 version = "0.2.0"
 dependencies = [
  "flygisk-abi",
+ "flygisk-native-common",
+ "flygisk-plt",
  "libc",
 ]
 
@@ -125,6 +127,7 @@ version = "0.2.0"
 dependencies = [
  "flygisk-abi",
  "flygisk-ksu",
+ "flygisk-native-common",
  "flygisk-native-launcher",
  "flygisk-ptracer",
  "libc",

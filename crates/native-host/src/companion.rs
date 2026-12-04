@@ -7,8 +7,50 @@ use std::{
         unix::{fs::MetadataExt, net::UnixStream, process::CommandExt},
     },
     process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
     time::Duration,
 };
+
+pub enum Backend {
+    Local(Client),
+    Broker {
+        socket: Arc<Mutex<UnixStream>>,
+        module_index: u16,
+    },
+}
+
+impl Backend {
+    pub fn connect(&mut self) -> io::Result<i32> {
+        match self {
+            Self::Local(client) => client.connect(),
+            Self::Broker {
+                socket,
+                module_index,
+            } => {
+                let guard = socket
+                    .lock()
+                    .map_err(|_| invalid("native companion broker lock poisoned"))?;
+                let idx = module_index.to_le_bytes();
+                send_frame(
+                    guard.as_raw_fd(),
+                    &[NATIVE_OP_CONNECT_COMPANION, idx[0], idx[1]],
+                    &[],
+                )?;
+                let (body, fds) = recv_frame(guard.as_raw_fd(), 16)?;
+                if body == [0] && fds.len() == 1 {
+                    Ok(fds[0])
+                } else {
+                    for fd in fds {
+                        unsafe {
+                            libc::close(fd);
+                        }
+                    }
+                    Err(invalid("native companion broker rejected connection"))
+                }
+            }
+        }
+    }
+}
 
 pub struct Client {
     bootstrap: Bootstrap,

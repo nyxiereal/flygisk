@@ -10,9 +10,13 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
-fn root_file(path: &Path, executable: bool) -> io::Result<PathBuf> {
+pub fn root_file(path: &Path, executable: bool) -> io::Result<PathBuf> {
     let path = canonical_file(path, executable)?;
     let metadata = fs::metadata(&path)?;
     if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
@@ -21,6 +25,153 @@ fn root_file(path: &Path, executable: bool) -> io::Result<PathBuf> {
         ));
     }
     Ok(path)
+}
+
+/// Manages a private root `native-companion` subprocess for one native module on behalf of
+/// an init-attached process (which may be non-root or SELinux-confined).
+pub struct NativeCompanionClient {
+    companion: PathBuf,
+    modules_root: PathBuf,
+    record: ModuleRecord,
+    running: Option<(Child, UnixStream)>,
+}
+
+impl NativeCompanionClient {
+    pub fn new(companion: PathBuf, modules_root: PathBuf, record: ModuleRecord) -> Self {
+        Self {
+            companion,
+            modules_root,
+            record,
+            running: None,
+        }
+    }
+
+    fn start(&mut self) -> io::Result<()> {
+        require_root()?;
+        let companion = root_file(&self.companion, true)?;
+        let (mut record, library) = open_record(&self.record.root, &self.record.library)?;
+        if record.dev != self.record.dev || record.ino != self.record.ino || !enabled(&record.root)
+        {
+            return Err(invalid("native module identity or enabled state changed"));
+        }
+        let (host, server) = UnixStream::pair()?;
+        host.set_read_timeout(Some(Duration::from_secs(5)))?;
+        host.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let metadata = fs::metadata(&companion)?;
+        record.fd = library.as_raw_fd();
+        let bootstrap = Bootstrap {
+            role: ROLE_COMPANION,
+            executable: companion.clone(),
+            executable_dev: metadata.dev(),
+            executable_ino: metadata.ino(),
+            companion: companion.clone(),
+            modules_root: self.modules_root.clone(),
+            control_fd: server.as_raw_fd(),
+            modules: vec![record],
+        };
+        let sealed = sealed_bootstrap(&bootstrap)?;
+        let inherit = [sealed.as_raw_fd(), library.as_raw_fd(), server.as_raw_fd()];
+        let mut command = Command::new(&companion);
+        command
+            .args([
+                "native-companion",
+                "--bootstrap-fd",
+                &sealed.as_raw_fd().to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .env_remove(BOOTSTRAP_ENV)
+            .env_remove("LD_PRELOAD");
+        unsafe {
+            command.pre_exec(move || {
+                for fd in inherit {
+                    cloexec(fd, false)?;
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn()?;
+        drop(server);
+        drop(library);
+        drop(sealed);
+        match recv_frame(host.as_raw_fd(), 16) {
+            Ok((body, fds)) if body == [0] && fds.is_empty() => {
+                self.running = Some((child, host));
+                Ok(())
+            }
+            Ok((_, fds)) => {
+                for fd in fds {
+                    unsafe {
+                        libc::close(fd);
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(invalid("invalid native companion handshake"))
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(error)
+            }
+        }
+    }
+
+    pub fn connect(&mut self) -> io::Result<OwnedFd> {
+        let mut error = invalid("native companion unavailable");
+        for _ in 0..2 {
+            if self
+                .running
+                .as_mut()
+                .is_some_and(|(child, _)| child.try_wait().ok().flatten().is_some())
+            {
+                self.running = None;
+            }
+            if self.running.is_none() {
+                self.start()?;
+            }
+            let (client, server) = UnixStream::pair()?;
+            let control = &self.running.as_ref().unwrap().1;
+            let result = send_frame(control.as_raw_fd(), &[1], &[server.as_raw_fd()])
+                .and_then(|_| recv_frame(control.as_raw_fd(), 16));
+            match result {
+                Ok((body, fds)) if body == [0] && fds.is_empty() => return Ok(client.into()),
+                Ok((_, fds)) => {
+                    for fd in fds {
+                        unsafe {
+                            libc::close(fd);
+                        }
+                    }
+                    error = invalid("native companion rejected connection");
+                }
+                Err(failure) => error = failure,
+            }
+            if let Some((mut child, control)) = self.running.take() {
+                drop(control);
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        Err(error)
+    }
+}
+
+impl Drop for NativeCompanionClient {
+    fn drop(&mut self) {
+        if let Some((mut child, control)) = self.running.take() {
+            drop(control);
+            let deadline = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < deadline {
+                if child.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 pub fn native_run(arguments: &[String]) -> io::Result<()> {

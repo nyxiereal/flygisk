@@ -41,6 +41,11 @@
       desc: "Apply module system trees when no other KernelSU metamodule is active.",
     },
     {
+      key: "init_attach",
+      label: "Native init attachment",
+      desc: "Attach to matching init-spawned native services declared in zn_modules.txt.",
+    },
+    {
       key: "debug_log",
       label: "Verbose diagnostics",
       desc: "Write detailed specialization events to /data/adb/flygisk/flygisk.log.",

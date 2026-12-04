@@ -1,5 +1,6 @@
 use crate::companion::CompanionSlot;
 use crate::control::{self, Paths, State};
+use crate::init_attach::{self, InitBroker};
 use crate::modules;
 use flygisk_abi::config::{AppPolicy, MODULE_DIR};
 use flygisk_abi::ipc::*;
@@ -102,9 +103,10 @@ impl Drop for BoundSocket {
 }
 
 struct Shared {
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
     companion64: Mutex<CompanionSlot>,
     companion32: Mutex<CompanionSlot>,
+    init_broker: Arc<InitBroker>,
     registered_umounts: Mutex<BTreeSet<String>>,
     first_process_started: AtomicBool,
     process_sock_addr: String,
@@ -183,13 +185,31 @@ fn dispatch_control(shared: &Shared, reader: &mut WireReader<'_>) -> io::Result<
     }
     let companion64 = lock(&shared.companion64)?.is_alive()?;
     let companion32 = lock(&shared.companion32)?.is_alive()?;
-    let mut state = lock(&shared.state)?;
-    state.companion64 = companion64;
-    state.companion32 = companion32;
-    let (status, response) = match state.command(&args) {
-        Ok(text) => (STATUS_OK, text),
-        Err(error) => (STATUS_ERR, error.to_string()),
+    let tracer_alive = shared.init_broker.is_tracer_alive();
+    let (status, response, reconcile_cfg) = {
+        let mut state = lock(&shared.state)?;
+        state.companion64 = companion64;
+        state.companion32 = companion32;
+        state.init_tracer_active = tracer_alive;
+        let result = state.command(&args);
+        let should_reconcile = result.is_ok()
+            && matches!(
+                args.first().map(String::as_str),
+                Some("reload" | "module-toggle" | "config-set")
+            );
+        let reconcile_cfg = should_reconcile.then(|| (state.paths.log.clone(), state.config.clone()));
+        let (status, response) = match result {
+            Ok(text) => (STATUS_OK, text),
+            Err(error) => (STATUS_ERR, error.to_string()),
+        };
+        (status, response, reconcile_cfg)
     };
+    if let Some((log_path, cfg)) = reconcile_cfg {
+        init_attach::reconcile_tracer(&shared.init_broker, &shared.state, &log_path, &cfg);
+        if let Ok(mut st) = lock(&shared.state) {
+            st.init_tracer_active = shared.init_broker.is_tracer_alive();
+        }
+    }
     let mut response_writer = WireWriter::new(status);
     response_writer.push_str32(&response);
     Ok(response_writer.into_bytes())
@@ -559,8 +579,17 @@ pub fn run() -> io::Result<()> {
     for byte in random {
         process_sock_addr.push_str(&format!("{byte:02x}"));
     }
+    let mut native_random = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut native_random)?;
+    let mut native_sock_addr = String::with_capacity(48);
+    native_sock_addr.push('\0');
+    native_sock_addr.push_str("flygisk-native-");
+    for byte in native_random {
+        native_sock_addr.push_str(&format!("{byte:02x}"));
+    }
     let process_socket = bind_unix_listener(process_sock_addr.as_bytes(), true)?;
     let boot_socket = bind_unix_listener(BOOT_ABSTRACT_SOCK, true)?;
+    let native_init_socket = bind_unix_listener(native_sock_addr.as_bytes(), true)?;
     let control_socket = BoundSocket::new(paths.ctl.clone())?;
     let mut state = State::load(paths.clone(), true)?;
     let scanned_modules = modules::scan(&paths.modules, &state.config).unwrap_or_default();
@@ -570,6 +599,12 @@ pub fn run() -> io::Result<()> {
         "system/lib/libflygisk.so",
         "lib64/libflygisk.so",
         "lib/libflygisk.so",
+        "lib64/libflygisk_native.so",
+        "lib64/libshadowhook.so",
+        "lib64/libshadowhook_nothing.so",
+        "lib/libflygisk_native.so",
+        "lib/libshadowhook.so",
+        "lib/libshadowhook_nothing.so",
     ] {
         let path = Path::new(MODULE_DIR).join(file);
         if path.is_file() {
@@ -591,6 +626,7 @@ pub fn run() -> io::Result<()> {
     state.companion64 = companion64.is_alive().unwrap_or(false);
     state.companion32 = companion32.is_alive().unwrap_or(false);
     let debug_log = state.config.debug_log;
+    let initial_config = state.config.clone();
     control::append_log(
         &paths.log,
         &format!(
@@ -602,10 +638,12 @@ pub fn run() -> io::Result<()> {
     )?;
     let zygote64_pid = Arc::new(AtomicU32::new(0));
     let zygote32_pid = Arc::new(AtomicU32::new(0));
+    let init_broker = Arc::new(InitBroker::new(native_sock_addr));
     let shared = Arc::new(Shared {
-        state: Mutex::new(state),
+        state: Arc::new(Mutex::new(state)),
         companion64: Mutex::new(companion64),
         companion32: Mutex::new(companion32),
+        init_broker: Arc::clone(&init_broker),
         registered_umounts: Mutex::new(BTreeSet::new()),
         first_process_started: AtomicBool::new(false),
         process_sock_addr: process_sock_addr.clone(),
@@ -613,6 +651,7 @@ pub fn run() -> io::Result<()> {
         zygote32_pid: Arc::clone(&zygote32_pid),
     });
     let _ = sync_ksu_try_umount(&shared);
+    init_attach::reconcile_tracer(&shared.init_broker, &shared.state, &paths.log, &initial_config);
 
     STOP.store(false, Ordering::Relaxed);
     let mut old_int: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -725,6 +764,11 @@ pub fn run() -> io::Result<()> {
             events: libc::POLLIN,
             revents: 0,
         },
+        libc::pollfd {
+            fd: native_init_socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
     ];
     while !STOP.load(Ordering::Relaxed) {
         let ready = unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, 250) };
@@ -776,8 +820,37 @@ pub fn run() -> io::Result<()> {
                 }
             }
         }
+        if polls[3].revents & libc::POLLIN != 0 {
+            match accept_unix(native_init_socket.as_raw_fd()) {
+                Ok(client_fd) => {
+                    let stream = UnixStream::from(client_fd);
+                    let broker = Arc::clone(&shared.init_broker);
+                    let log_p = paths.log.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("flygisk-native-init".into())
+                        .spawn(move || {
+                            if let Err(err) =
+                                init_attach::serve_native_init_session(stream, broker, log_p.clone())
+                            {
+                                let _ = control::append_log(
+                                    &log_p,
+                                    &format!("native-init session failed: {err}"),
+                                );
+                            }
+                        });
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => {
+                    let _ = control::append_log(
+                        &paths.log,
+                        &format!("native-init accept error: {error}"),
+                    );
+                }
+            }
+        }
     }
 
+    shared.init_broker.stop_tracer();
     monitor_stop.store(true, Ordering::SeqCst);
     let _ = monitor_handle.join();
     control::append_log(&paths.log, "daemon stopped")

@@ -1,21 +1,31 @@
-//! Native modules for an explicit root launch. No process attachment or runtime callbacks.
+//! Native modules for explicit root launch and automatic init attachment.
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod companion;
 mod symbols;
 
+use flygisk_abi::ipc::{peer_cred, recv_frame, send_frame};
 use flygisk_native_common::*;
 use libc::{c_char, c_int, c_void};
 use std::{
     collections::BTreeMap,
     io,
-    os::fd::{FromRawFd, OwnedFd},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     path::Path,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicI32, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::Duration,
 };
 
 static RESOLVERS: OnceLock<Mutex<BTreeMap<usize, Arc<symbols::Resolver>>>> = OnceLock::new();
-static MODULES: OnceLock<Mutex<BTreeMap<usize, Arc<Mutex<companion::Client>>>>> = OnceLock::new();
+static MODULES: OnceLock<Mutex<BTreeMap<usize, Arc<Mutex<companion::Backend>>>>> = OnceLock::new();
 static INLINE: Mutex<BTreeMap<usize, (usize, Vec<u8>)>> = Mutex::new(BTreeMap::new());
+static SHADOWHOOK_NOTHING_FD: AtomicI32 = AtomicI32::new(-1);
+static ORIG_SHADOWHOOK_DLOPEN: AtomicUsize = AtomicUsize::new(0);
 
 fn report(error: impl std::fmt::Display) {
     eprintln!("flygisk_native: {error}");
@@ -54,13 +64,27 @@ unsafe extern "C" fn plt_hook(
         if name.as_bytes().is_empty() || !executable_pointer(replacement as usize) {
             return Err(invalid("invalid native PLT hook arguments"));
         }
-        let image = symbols::images()?
+        let (dev, ino) = if let Some(image) = symbols::images()?
             .into_iter()
             .find(|image| image.base == base as usize)
-            .ok_or_else(|| invalid("PLT image base is not currently loaded"))?;
+        {
+            (image.dev, image.ino)
+        } else {
+            // Non-root init services cannot stat FD-loaded module paths under /data/adb;
+            // identify the mapping directly from /proc/self/maps.
+            let maps = flygisk_plt::maps::self_maps()?;
+            let mapping = maps
+                .iter()
+                .find(|m| m.start == base as usize && m.inode != 0)
+                .ok_or_else(|| invalid("PLT image base is not currently loaded"))?;
+            (
+                libc::makedev(mapping.device_major, mapping.device_minor) as u64,
+                mapping.inode,
+            )
+        };
         flygisk_plt::hook::plt_hook_register(
-            image.dev as _,
-            image.ino as _,
+            dev as _,
+            ino as _,
             name.as_ptr(),
             replacement,
             original,
@@ -79,6 +103,24 @@ unsafe extern "C" fn plt_hook(
 #[cfg(target_os = "android")]
 mod engine {
     use super::*;
+    #[repr(C)]
+    struct Ext {
+        flags: u64,
+        reserved: *mut c_void,
+        size: usize,
+        relro: c_int,
+        library: c_int,
+        offset: i64,
+        namespace: *mut c_void,
+    }
+    #[link(name = "android")]
+    extern "C" {
+        fn android_dlopen_ext(
+            name: *const c_char,
+            flags: c_int,
+            ext: *const Ext,
+        ) -> *mut c_void;
+    }
     #[link(name = "shadowhook")]
     extern "C" {
         fn shadowhook_init(mode: c_int, debuggable: bool) -> c_int;
@@ -92,13 +134,92 @@ mod engine {
         fn shadowhook_unhook(stub: *mut c_void) -> c_int;
         fn shadowhook_get_errno() -> c_int;
     }
+    unsafe extern "C" fn dlopen_nothing_shim(
+        filename: *const c_char,
+        flags: c_int,
+    ) -> *mut c_void {
+        if !filename.is_null() {
+            let name = core::ffi::CStr::from_ptr(filename).to_bytes();
+            if name.ends_with(b"libshadowhook_nothing.so") {
+                let fd = SHADOWHOOK_NOTHING_FD.load(Ordering::Acquire);
+                if fd >= 0 {
+                    let ext = Ext {
+                        flags: 0x10,
+                        reserved: core::ptr::null_mut(),
+                        size: 0,
+                        relro: -1,
+                        library: fd,
+                        offset: 0,
+                        namespace: core::ptr::null_mut(),
+                    };
+                    return android_dlopen_ext(filename, flags, &ext);
+                }
+            }
+        }
+        let orig = ORIG_SHADOWHOOK_DLOPEN.load(Ordering::Acquire);
+        if orig != 0 {
+            let f: unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void =
+                core::mem::transmute(orig);
+            f(filename, flags)
+        } else {
+            libc::dlopen(filename, flags)
+        }
+    }
+    unsafe fn init_shadowhook() -> c_int {
+        let nothing_fd = SHADOWHOOK_NOTHING_FD.load(Ordering::Acquire);
+        let hooked_dev_ino = if nothing_fd >= 0 {
+            flygisk_plt::maps::self_maps().ok().and_then(|maps| {
+                let m = maps.iter().find(|m| {
+                    m.inode != 0
+                        && m.path
+                            .as_deref()
+                            .is_some_and(|p| p.ends_with("libshadowhook.so"))
+                })?;
+                let dev = libc::makedev(m.device_major, m.device_minor);
+                let ino = m.inode;
+                let mut orig: *mut c_void = core::ptr::null_mut();
+                flygisk_plt::hook::plt_hook_register(
+                    dev as _,
+                    ino as _,
+                    b"dlopen\0".as_ptr().cast(),
+                    dlopen_nothing_shim as *mut c_void,
+                    &mut orig,
+                );
+                if flygisk_plt::hook::plt_hook_commit() && !orig.is_null() {
+                    ORIG_SHADOWHOOK_DLOPEN.store(orig as usize, Ordering::Release);
+                    Some((dev, ino, orig))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let status = shadowhook_init(1, false);
+        if let Some((dev, ino, orig)) = hooked_dev_ino {
+            flygisk_plt::hook::plt_hook_register(
+                dev as _,
+                ino as _,
+                b"dlopen\0".as_ptr().cast(),
+                orig,
+                core::ptr::null_mut(),
+            );
+            let _ = flygisk_plt::hook::plt_hook_commit();
+            ORIG_SHADOWHOOK_DLOPEN.store(0, Ordering::Release);
+        }
+        let old = SHADOWHOOK_NOTHING_FD.swap(-1, Ordering::AcqRel);
+        if old >= 0 {
+            libc::close(old);
+        }
+        status
+    }
     pub unsafe fn hook(
         target: *mut c_void,
         replacement: *mut c_void,
         original: *mut *mut c_void,
     ) -> io::Result<usize> {
         static INITIALIZED: OnceLock<c_int> = OnceLock::new();
-        let status = *INITIALIZED.get_or_init(|| shadowhook_init(1, false));
+        let status = *INITIALIZED.get_or_init(|| init_shadowhook());
         if status != 0 {
             return Err(invalid(format!(
                 "ShadowHook initialization failed: {status}"
@@ -370,9 +491,8 @@ fn initialize(fd: i32) -> io::Result<()> {
         {
             return Err(invalid("unsupported native module ABI or callback"));
         }
-        let client = Arc::new(Mutex::new(companion::Client::new(
-            bootstrap.clone(),
-            record.clone(),
+        let client = Arc::new(Mutex::new(companion::Backend::Local(
+            companion::Client::new(bootstrap.clone(), record.clone()),
         )));
         MODULES
             .get_or_init(Default::default)
@@ -386,6 +506,130 @@ fn initialize(fd: i32) -> io::Result<()> {
         bootstrap.modules.len()
     );
     Ok(())
+}
+
+fn attach_from_socket(sock_fd: c_int) -> io::Result<()> {
+    if !(3..=1_048_576).contains(&sock_fd) {
+        return Err(invalid("invalid init-attach socket descriptor"));
+    }
+    cloexec(sock_fd, true)?;
+    let stream = unsafe { UnixStream::from_raw_fd(sock_fd) };
+    if peer_cred(stream.as_raw_fd())?.0 != 0 {
+        return Err(invalid("init-attach broker peer is not root"));
+    }
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    send_frame(stream.as_raw_fd(), &[NATIVE_OP_BOOTSTRAP], &[])?;
+    let (payload, initial_fds) = recv_frame(stream.as_raw_fd(), MAX_BYTES)?;
+    let mut owned_fds: Vec<OwnedFd> = initial_fds
+        .into_iter()
+        .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+        .collect();
+    let mut bootstrap = Bootstrap::decode(&payload)?;
+    while owned_fds.len() < bootstrap.modules.len() {
+        let (chunk, more_fds) = recv_frame(stream.as_raw_fd(), 16)?;
+        if chunk != [0] || more_fds.is_empty() {
+            for fd in more_fds {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            return Err(invalid("malformed init-attach module descriptor batch"));
+        }
+        for fd in more_fds {
+            owned_fds.push(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        if owned_fds.len() > bootstrap.modules.len() {
+            return Err(invalid("too many init-attach descriptors"));
+        }
+    }
+    if owned_fds.len() != bootstrap.modules.len() {
+        return Err(invalid("init-attach descriptor count mismatch"));
+    }
+    for (record, fd) in bootstrap.modules.iter_mut().zip(owned_fds.iter()) {
+        cloexec(fd.as_raw_fd(), true)?;
+        record.fd = fd.as_raw_fd();
+    }
+    bootstrap.validate(ROLE_INIT_HOST)?;
+    let socket = Arc::new(Mutex::new(stream));
+    let mut loaded: u16 = 0;
+    for (index, (record, library_fd)) in bootstrap
+        .modules
+        .iter()
+        .zip(owned_fds.into_iter())
+        .enumerate()
+    {
+        let handle = match unsafe { load_library(record) } {
+            Ok(handle) => {
+                drop(library_fd);
+                handle
+            }
+            Err(error) => {
+                drop(library_fd);
+                report(format!("skipping {}: {error}", record.library.display()));
+                continue;
+            }
+        };
+        let module: NativeModule = match unsafe { module_export(handle, b"zn_module\0", record) } {
+            Ok(module) => module,
+            Err(error) => {
+                report(format!("skipping {}: {error}", record.library.display()));
+                continue;
+            }
+        };
+        if !(1..=API_VERSION).contains(&module.target_api_version)
+            || module.on_loaded.is_none()
+            || !executable_pointer(module.on_loaded.unwrap() as usize)
+        {
+            report(format!(
+                "skipping {}: unsupported native module ABI or callback",
+                record.library.display()
+            ));
+            continue;
+        }
+        let backend = Arc::new(Mutex::new(companion::Backend::Broker {
+            socket: Arc::clone(&socket),
+            module_index: index as u16,
+        }));
+        MODULES
+            .get_or_init(Default::default)
+            .lock()
+            .map_err(|_| invalid("native module registry poisoned"))?
+            .insert(handle as usize, backend);
+        unsafe { module.on_loaded.unwrap()(handle, &API) };
+        loaded = loaded.saturating_add(1);
+    }
+    if let Ok(guard) = socket.lock() {
+        let count = loaded.to_le_bytes();
+        let _ = send_frame(
+            guard.as_raw_fd(),
+            &[NATIVE_OP_DONE, count[0], count[1]],
+            &[],
+        );
+        let _ = recv_frame(guard.as_raw_fd(), 16);
+    }
+    Ok(())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn flygisk_native_attach(sock_fd: c_int, nothing_fd: c_int) -> c_int {
+    if nothing_fd >= 3 {
+        let _ = cloexec(nothing_fd, true);
+        let prev = SHADOWHOOK_NOTHING_FD.swap(nothing_fd, Ordering::AcqRel);
+        if prev >= 0 {
+            libc::close(prev);
+        }
+    }
+    match attach_from_socket(sock_fd) {
+        Ok(()) => 0,
+        Err(error) => {
+            let prev = SHADOWHOOK_NOTHING_FD.swap(-1, Ordering::AcqRel);
+            if prev >= 0 {
+                libc::close(prev);
+            }
+            fail(error)
+        }
+    }
 }
 
 #[cfg(target_os = "android")]

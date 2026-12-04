@@ -50,6 +50,7 @@ pub struct FlygiskConfig {
     pub restore_jni: bool,
     pub strict_umount: bool,
     pub auto_mount_fallback: bool,
+    pub init_attach: bool,
     pub debug_log: bool,
     pub disabled_modules: Vec<String>,
     pub app_policies: BTreeMap<String, AppPolicy>,
@@ -63,6 +64,7 @@ impl Default for FlygiskConfig {
             restore_jni: true,
             strict_umount: true,
             auto_mount_fallback: true,
+            init_attach: false,
             debug_log: false,
             disabled_modules: Vec::new(),
             app_policies: BTreeMap::new(),
@@ -106,6 +108,7 @@ impl FlygiskConfig {
                 "restore_jni" => cfg.restore_jni = parse_bool(val, true),
                 "strict_umount" => cfg.strict_umount = parse_bool(val, true),
                 "auto_mount_fallback" => cfg.auto_mount_fallback = parse_bool(val, true),
+                "init_attach" => cfg.init_attach = parse_bool(val, false),
                 "debug_log" => cfg.debug_log = parse_bool(val, false),
                 "disabled_module" if !val.is_empty() => {
                     if !cfg.disabled_modules.iter().any(|m| m == val) {
@@ -141,6 +144,7 @@ impl FlygiskConfig {
             "auto_mount_fallback={}\n",
             bool_str(self.auto_mount_fallback)
         ));
+        out.push_str(&format!("init_attach={}\n", bool_str(self.init_attach)));
         out.push_str(&format!("debug_log={}\n", bool_str(self.debug_log)));
         for m in &self.disabled_modules {
             out.push_str(&format!("disabled_module={m}\n"));
@@ -196,11 +200,14 @@ mod tests {
     #[test]
     fn config_roundtrip() {
         let mut cfg = FlygiskConfig::default();
+        assert!(!cfg.init_attach);
+        cfg.init_attach = true;
         cfg.debug_log = true;
         cfg.set_module_enabled("foo", false);
         cfg.set_app_policy("com.bank.app", AppPolicy::StealthSkip);
         let s = cfg.serialize();
         let parsed = FlygiskConfig::parse(&s);
         assert_eq!(parsed, cfg);
+        assert!(!FlygiskConfig::parse("init_attach=invalid\n").init_attach);
     }
 }

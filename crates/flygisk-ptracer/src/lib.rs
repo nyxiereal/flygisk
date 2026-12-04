@@ -1,3 +1,8 @@
+pub mod abi_layout;
+pub mod init_attach;
+mod regs;
+mod session;
+
 use flygisk_abi::EntryArgs;
 use std::fs;
 use std::io;

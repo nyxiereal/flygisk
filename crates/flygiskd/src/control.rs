@@ -1,6 +1,6 @@
 use crate::{json, modules};
 use flygisk_abi::config::{self, AppPolicy, FlygiskConfig};
-use flygisk_ksu::{ksu, mount, umount, KsuState};
+use flygisk_ksu::{ksu, mount, nomount, umount, KsuState};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -163,6 +163,8 @@ impl State {
     }
 
     fn status(&self) -> io::Result<String> {
+        let active = ksu::active_metamodule();
+        let nomount = nomount::NoMountState::detect(&self.paths.modules, active.as_deref());
         let modules = match modules::scan(&self.paths.modules, &self.config) {
             Ok(m) => m,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -192,7 +194,32 @@ impl State {
             ),
             (
                 "active_metamodule",
-                ksu::active_metamodule().map_or_else(|| "null".into(), |s| json::string(&s)),
+                active
+                    .as_deref()
+                    .map_or_else(|| "null".into(), json::string),
+            ),
+            (
+                "nomount",
+                json::object(&[
+                    ("installed", nomount.installed.to_string()),
+                    ("enabled", nomount.enabled.to_string()),
+                    ("active", nomount.active.to_string()),
+                    ("available", nomount.available.to_string()),
+                    (
+                        "version",
+                        nomount
+                            .version
+                            .as_deref()
+                            .map_or_else(|| "null".into(), json::string),
+                    ),
+                    (
+                        "error",
+                        nomount
+                            .error
+                            .as_deref()
+                            .map_or_else(|| "null".into(), json::string),
+                    ),
+                ]),
             ),
             (
                 "zygisk_modules_total",
@@ -239,11 +266,9 @@ impl State {
             ),
             (
                 "mount_mode",
-                json::string(if ksu::active_metamodule().is_some() {
-                    "coexist"
-                } else {
-                    "fallback"
-                }),
+                json::string(
+                    nomount.mount_mode(active.as_deref(), self.config.auto_mount_fallback),
+                ),
             ),
         ]))
     }

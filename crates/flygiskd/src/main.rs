@@ -5,7 +5,7 @@ mod json;
 mod modules;
 
 use flygisk_abi::config::{FlygiskConfig, CONFIG_PATH, MODULES_ROOT};
-use flygisk_ksu::{ksu, mount, KsuState};
+use flygisk_ksu::{ksu, mount, nomount, KsuState};
 use std::io;
 use std::path::Path;
 
@@ -36,6 +36,37 @@ fn run() -> io::Result<Option<String>> {
             let force = args.iter().any(|a| a == "--force");
             let config = FlygiskConfig::load(Path::new(CONFIG_PATH));
             let metamodule = ksu::active_metamodule();
+            if metamodule.as_deref() == Some("nomount") {
+                let root = Path::new(MODULES_ROOT);
+                let dry_run = args.iter().any(|a| a == "--dry-run");
+                if dry_run {
+                    return Ok(Some(json::object(&[
+                        ("backend", json::string("nomount")),
+                        ("dry_run", "true".into()),
+                        ("modules", json::array(nomount::modules(root)?.iter().map(|(id, _)| json::string(id)))),
+                    ])));
+                }
+                // NoMount initializes after this boot hook and owns metamount.sh.
+                if !force {
+                    return Ok(Some(json::object(&[
+                        ("mounted", "false".into()),
+                        ("backend", json::string("nomount")),
+                        ("delegated", "true".into()),
+                        ("reason", json::string("NoMount owns module redirection through metamount.sh")),
+                    ])));
+                }
+                let state = nomount::NoMountState::detect(root, metamodule.as_deref());
+                if !state.enabled || !state.available {
+                    return Err(io::Error::other(state.error.unwrap_or_else(|| "NoMount is unavailable".into())));
+                }
+                let modules = nomount::execute(root)?;
+                return Ok(Some(json::object(&[
+                    ("mounted", "false".into()),
+                    ("redirected", "true".into()),
+                    ("backend", json::string("nomount")),
+                    ("modules", json::array(modules.iter().map(|id| json::string(id)))),
+                ])));
+            }
             if !force && (metamodule.as_deref().is_some_and(|id| id != "flygisk") || !config.auto_mount_fallback) {
                 return Ok(Some(json::object(&[("mounted", "false".into()), ("reason", json::string("another metamodule is active or automatic mounting is disabled"))])));
             }

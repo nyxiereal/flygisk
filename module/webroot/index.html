@@ -3,120 +3,111 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
   <title>Flygisk</title>
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
-      <svg class="mark" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-        <rect x="2" y="2" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" />
-        <path d="M7 16V8h10M7 12h7" fill="none" stroke="currentColor" stroke-width="1.75" />
-      </svg>
-      <div>
-        <div class="title">FLYGISK</div>
-        <div class="subtitle" id="header-meta">Rust Zygisk runtime</div>
-      </div>
-    </div>
-    <div class="header-actions">
-      <span class="status-tag" id="daemon-badge">CHECKING</span>
-      <button class="btn" id="btn-refresh" type="button">Refresh</button>
-    </div>
+    <div class="title">Flygisk</div>
+    <button class="btn icon-button" id="btn-refresh" type="button" aria-label="Refresh all data" title="Refresh all data">
+      <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z" /></svg>
+    </button>
   </header>
 
   <nav class="tabs" role="tablist" aria-label="Flygisk sections">
-    <button class="tab active" data-tab="runtime" role="tab" aria-selected="true" type="button">Runtime</button>
-    <button class="tab" data-tab="modules" role="tab" aria-selected="false" type="button">Modules</button>
-    <button class="tab" data-tab="apps" role="tab" aria-selected="false" type="button">Apps</button>
-    <button class="tab" data-tab="mounts" role="tab" aria-selected="false" type="button">Mounts</button>
+    <button class="tab active" id="nav-runtime" data-tab="runtime" role="tab" aria-controls="tab-runtime" aria-selected="true" type="button">
+      <span class="nav-indicator"><svg class="nav-icon-unselected" viewBox="0 -960 960 960" width="24" height="24" aria-hidden="true"><path d="M360-360v-240h240v240H360Zm80-80h80v-80h-80v80Zm-80 320v-80h-80q-33 0-56.5-23.5T200-280v-80h-80v-80h80v-80h-80v-80h80v-80q0-33 23.5-56.5T280-760h80v-80h80v80h80v-80h80v80h80q33 0 56.5 23.5T760-680v80h80v80h-80v80h80v80h-80v80q0 33-23.5 56.5T680-200h-80v80h-80v-80h-80v80h-80Zm320-160v-400H280v400h400ZM480-480Z" /></svg><svg class="nav-icon-selected" viewBox="0 -960 960 960" width="24" height="24" aria-hidden="true"><path d="M360-360v-240h240v240H360Zm0 240v-80h-80q-33 0-56.5-23.5T200-280v-80h-80v-80h80v-80h-80v-80h80v-80q0-33 23.5-56.5T280-760h80v-80h80v80h80v-80h80v80h80q33 0 56.5 23.5T760-680v80h80v80h-80v80h80v80h-80v80q0 33-23.5 56.5T680-200h-80v80h-80v-80h-80v80h-80Zm320-160v-400H280v400h400Z" /></svg></span>
+      <span>Runtime</span>
+    </button>
+    <button class="tab" id="nav-modules" data-tab="modules" role="tab" aria-controls="tab-modules" aria-selected="false" tabindex="-1" type="button">
+      <span class="nav-indicator"><svg class="nav-icon-unselected" viewBox="0 -960 960 960" width="24" height="24" aria-hidden="true"><path d="M352-120H200q-33 0-56.5-23.5T120-200v-152q48 0 84-30.5t36-77.5q0-47-36-77.5T120-568v-152q0-33 23.5-56.5T200-800h160q0-42 29-71t71-29q42 0 71 29t29 71h160q33 0 56.5 23.5T800-720v160q42 0 71 29t29 71q0 42-29 71t-71 29v160q0 33-23.5 56.5T720-120H568q0-50-31.5-85T460-240q-45 0-76.5 35T352-120Zm-152-80h85q24-66 77-93t98-27q45 0 98 27t77 93h85v-240h80q8 0 14-6t6-14q0-8-6-14t-14-6h-80v-240H480v-80q0-8-6-14t-14-6q-8 0-14 6t-6 14v80H200v88q54 20 87 67t33 105q0 57-33 104t-87 68v88Zm260-260Z" /></svg><svg class="nav-icon-selected" viewBox="0 -960 960 960" width="24" height="24" aria-hidden="true"><path d="M352-120H200q-33 0-56.5-23.5T120-200v-152q48 0 84-30.5t36-77.5q0-47-36-77.5T120-568v-152q0-33 23.5-56.5T200-800h160q0-42 29-71t71-29q42 0 71 29t29 71h160q33 0 56.5 23.5T800-720v160q42 0 71 29t29 71q0 42-29 71t-71 29v160q0 33-23.5 56.5T720-120H568q0-50-31.5-85T460-240q-45 0-76.5 35T352-120Z" /></svg></span>
+      <span>Modules</span>
+    </button>
+    <button class="tab" id="nav-apps" data-tab="apps" role="tab" aria-controls="tab-apps" aria-selected="false" tabindex="-1" type="button">
+      <span class="nav-indicator"><svg class="nav-icon-unselected" viewBox="0 -960 960 960" width="24" height="24" aria-hidden="true"><path d="M240-160q-33 0-56.5-23.5T160-240q0-33 23.5-56.5T240-320q33 0 56.5 23.5T320-240q0 33-23.5 56.5T240-160Zm240 0q-33 0-56.5-23.5T400-240q0-33 23.5-56.5T480-320q33 0 56.5 23.5T560-240q0 33-23.5 56.5T480-160Zm240 0q-33 0-56.5-23.5T640-240q0-33 23.5-56.5T720-320q33 0 56.5 23.5T800-240q0 33-23.5 56.5T720-160ZM240-400q-33 0-56.5-23.5T160-480q0-33 23.5-56.5T240-560q33 0 56.5 23.5T320-480q0 33-23.5 56.5T240-400Zm240 0q-33 0-56.5-23.5T400-480q0-33 23.5-56.5T480-560q33 0 56.5 23.5T560-480q0 33-23.5 56.5T480-400Zm240 0q-33 0-56.5-23.5T640-480q0-33 23.5-56.5T720-560q33 0 56.5 23.5T800-480q0 33-23.5 56.5T720-400ZM240-640q-33 0-56.5-23.5T160-720q0-33 23.5-56.5T240-800q33 0 56.5 23.5T320-720q0 33-23.5 56.5T240-640Zm240 0q-33 0-56.5-23.5T400-720q0-33 23.5-56.5T480-800q33 0 56.5 23.5T560-720q0 33-23.5 56.5T480-640Zm240 0q-33 0-56.5-23.5T640-720q0-33 23.5-56.5T720-800q33 0 56.5 23.5T800-720q0 33-23.5 56.5T720-640Z" /></svg><svg class="nav-icon-selected" viewBox="0 -960 960 960" width="24" height="24" aria-hidden="true"><path d="M240-160q-33 0-56.5-23.5T160-240q0-33 23.5-56.5T240-320q33 0 56.5 23.5T320-240q0 33-23.5 56.5T240-160Zm240 0q-33 0-56.5-23.5T400-240q0-33 23.5-56.5T480-320q33 0 56.5 23.5T560-240q0 33-23.5 56.5T480-160Zm240 0q-33 0-56.5-23.5T640-240q0-33 23.5-56.5T720-320q33 0 56.5 23.5T800-240q0 33-23.5 56.5T720-160ZM240-400q-33 0-56.5-23.5T160-480q0-33 23.5-56.5T240-560q33 0 56.5 23.5T320-480q0 33-23.5 56.5T240-400Zm240 0q-33 0-56.5-23.5T400-480q0-33 23.5-56.5T480-560q33 0 56.5 23.5T560-480q0 33-23.5 56.5T480-400Zm240 0q-33 0-56.5-23.5T640-480q0-33 23.5-56.5T720-560q33 0 56.5 23.5T800-480q0 33-23.5 56.5T720-400ZM240-640q-33 0-56.5-23.5T160-720q0-33 23.5-56.5T240-800q33 0 56.5 23.5T320-720q0 33-23.5 56.5T240-640Zm240 0q-33 0-56.5-23.5T400-720q0-33 23.5-56.5T480-800q33 0 56.5 23.5T560-720q0 33-23.5 56.5T480-640Zm240 0q-33 0-56.5-23.5T640-720q0-33 23.5-56.5T720-800q33 0 56.5 23.5T800-720q0 33-23.5 56.5T720-640Z" /></svg></span>
+      <span>Apps</span>
+    </button>
+    <button class="tab" id="nav-mounts" data-tab="mounts" role="tab" aria-controls="tab-mounts" aria-selected="false" tabindex="-1" type="button">
+      <span class="nav-indicator"><svg class="nav-icon-unselected" viewBox="0 -960 960 960" width="24" height="24" aria-hidden="true"><path d="M480-118 120-398l66-50 294 228 294-228 66 50-360 280Zm0-202L120-600l360-280 360 280-360 280Zm0-280Zm0 178 230-178-230-178-230 178 230 178Z" /></svg><svg class="nav-icon-selected" viewBox="0 -960 960 960" width="24" height="24" aria-hidden="true"><path d="M480-118 120-398l66-50 294 228 294-228 66 50-360 280Zm0-202L120-600l360-280 360 280-360 280Z" /></svg></span>
+      <span>Mounts</span>
+    </button>
   </nav>
 
   <main class="content">
-    <div id="banner" class="banner hidden" role="status"></div>
+    <div id="banner" class="banner hidden" role="status" aria-live="polite" aria-atomic="true"></div>
 
-    <section id="tab-runtime" class="panel">
-      <div class="section-head">
-        <h2>Process targets</h2>
-        <div class="btn-row">
-          <button class="btn" id="btn-reload" type="button">Reload config</button>
-          <button class="btn accent" id="btn-sync-umount" type="button">Sync KSU umount</button>
-        </div>
+    <section id="tab-runtime" class="panel" role="tabpanel" aria-labelledby="nav-runtime" tabindex="0">
+      <div class="page-head">
+        <div><h1>Runtime</h1><p class="subtitle" id="header-meta">Checking the Zygisk runtime</p></div>
+        <span class="status-tag" id="daemon-badge" role="status">Checking</span>
       </div>
-      <div class="kv-grid" id="runtime-grid">
-        <div class="kv skeleton-block"><span class="k">Zygote 64</span><span class="v skeleton-line"></span></div>
-        <div class="kv skeleton-block"><span class="k">Zygote 32</span><span class="v skeleton-line"></span></div>
-        <div class="kv skeleton-block"><span class="k">KernelSU</span><span class="v skeleton-line"></span></div>
-        <div class="kv skeleton-block"><span class="k">Metamodule</span><span class="v skeleton-line"></span></div>
+      <div class="section-head"><h2>Process targets</h2></div>
+      <div class="kv-grid" id="runtime-grid" aria-busy="true">
+        <div class="kv skeleton-block"><span class="k">Zygote 64</span><span class="v skeleton-line" aria-hidden="true"></span></div>
+        <div class="kv skeleton-block"><span class="k">Zygote 32</span><span class="v skeleton-line" aria-hidden="true"></span></div>
+        <div class="kv skeleton-block"><span class="k">KernelSU</span><span class="v skeleton-line" aria-hidden="true"></span></div>
+        <div class="kv skeleton-block"><span class="k">Metamodule</span><span class="v skeleton-line" aria-hidden="true"></span></div>
+        <div class="kv skeleton-block"><span class="k">NoMount</span><span class="v skeleton-line" aria-hidden="true"></span></div>
       </div>
-
-      <div class="section-head">
-        <h2>Telemetry</h2>
-      </div>
-      <div class="kv-grid" id="stats-grid">
-        <div class="kv skeleton-block"><span class="k">Apps specialized</span><span class="v skeleton-line"></span></div>
-        <div class="kv skeleton-block"><span class="k">Self-unloaded</span><span class="v skeleton-line"></span></div>
-        <div class="kv skeleton-block"><span class="k">Namespace umounts</span><span class="v skeleton-line"></span></div>
-        <div class="kv skeleton-block"><span class="k">Active Zygisk modules</span><span class="v skeleton-line"></span></div>
+      <div class="btn-row runtime-actions">
+        <button class="btn accent" id="btn-sync-umount" type="button"><span>Sync KSU umount</span></button>
+        <button class="btn" id="btn-reload" type="button"><span>Reload config</span></button>
       </div>
 
-      <div class="section-head">
-        <h2>Runtime flags</h2>
+      <div class="section-head"><h2>Telemetry</h2></div>
+      <div class="kv-grid" id="stats-grid" aria-busy="true">
+        <div class="kv skeleton-block"><span class="k">Apps specialized</span><span class="v skeleton-line" aria-hidden="true"></span></div>
+        <div class="kv skeleton-block"><span class="k">Self-unloaded</span><span class="v skeleton-line" aria-hidden="true"></span></div>
+        <div class="kv skeleton-block"><span class="k">Namespace umounts</span><span class="v skeleton-line" aria-hidden="true"></span></div>
+        <div class="kv skeleton-block"><span class="k">Zygisk modules</span><span class="v skeleton-line" aria-hidden="true"></span></div>
       </div>
-      <div class="list" id="config-list">
-        <div class="row skeleton-row"><span class="skeleton-line"></span></div>
-        <div class="row skeleton-row"><span class="skeleton-line"></span></div>
+
+      <div class="section-head"><h2>Runtime flags</h2></div>
+      <div class="list" id="config-list" aria-busy="true">
+        <div class="row skeleton-row" aria-hidden="true"><span class="skeleton-line"></span><span class="skeleton-switch"></span></div>
+        <div class="row skeleton-row" aria-hidden="true"><span class="skeleton-line"></span><span class="skeleton-switch"></span></div>
+        <div class="row skeleton-row" aria-hidden="true"><span class="skeleton-line"></span><span class="skeleton-switch"></span></div>
+        <div class="row skeleton-row" aria-hidden="true"><span class="skeleton-line"></span><span class="skeleton-switch"></span></div>
+        <div class="row skeleton-row" aria-hidden="true"><span class="skeleton-line"></span><span class="skeleton-switch"></span></div>
+        <div class="row skeleton-row" aria-hidden="true"><span class="skeleton-line"></span><span class="skeleton-switch"></span></div>
       </div>
     </section>
 
-    <section id="tab-modules" class="panel hidden">
-      <div class="section-head">
-        <h2>Installed modules</h2>
-        <span class="mono muted" id="modules-count">0 modules</span>
-      </div>
-      <div class="list" id="modules-list">
-        <div class="row skeleton-row"><span class="skeleton-line"></span></div>
-        <div class="row skeleton-row"><span class="skeleton-line"></span></div>
+    <section id="tab-modules" class="panel hidden" role="tabpanel" aria-labelledby="nav-modules" tabindex="0">
+      <div class="page-head"><div><h1>Modules</h1><p class="subtitle">Installed modules and Zygisk loading</p></div></div>
+      <div class="section-head"><h2>Installed modules</h2><span class="muted count" id="modules-count">Loading</span></div>
+      <div class="list" id="modules-list" aria-busy="true">
+        <div class="row skeleton-row" aria-hidden="true"><span class="skeleton-line"></span><span class="skeleton-switch"></span></div>
+        <div class="row skeleton-row" aria-hidden="true"><span class="skeleton-line"></span><span class="skeleton-switch"></span></div>
       </div>
     </section>
 
-    <section id="tab-apps" class="panel hidden">
-      <div class="section-head">
-        <h2>Per-app policy</h2>
-        <span class="mono muted" id="apps-count">0 packages</span>
-      </div>
+    <section id="tab-apps" class="panel hidden" role="tabpanel" aria-labelledby="nav-apps" tabindex="0">
+      <div class="page-head"><div><h1>Apps</h1><p class="subtitle">Set a specialization policy for each package</p></div></div>
+      <div class="section-head"><h2>Per-app policy</h2><span class="muted count" id="apps-count">Loading</span></div>
       <div class="toolbar">
-        <input id="app-search" class="input" type="search" placeholder="Filter package name" autocomplete="off" />
-        <select id="app-filter" class="select" aria-label="Filter policy">
-          <option value="all">All packages</option>
-          <option value="custom">Custom policy</option>
-          <option value="umount">Umount</option>
-          <option value="stealth_skip">Stealth skip</option>
-          <option value="allow">Allow</option>
-        </select>
+        <div class="field search-field"><label for="app-search">Package name</label><input id="app-search" class="input" type="search" placeholder="Filter packages" autocomplete="off" spellcheck="false" /></div>
+        <div class="field"><label for="app-filter">Policy filter</label><select id="app-filter" class="select" aria-label="Filter policy">
+          <option value="all">All packages</option><option value="custom">Custom policy</option><option value="umount">Umount</option><option value="stealth_skip">Stealth skip</option><option value="allow">Allow</option>
+        </select></div>
       </div>
-      <div class="list" id="apps-list">
-        <div class="row skeleton-row"><span class="skeleton-line"></span></div>
-        <div class="row skeleton-row"><span class="skeleton-line"></span></div>
+      <div class="list" id="apps-list" aria-busy="true">
+        <div class="row skeleton-row" aria-hidden="true"><span class="skeleton-line"></span><span class="skeleton-field"></span></div>
+        <div class="row skeleton-row" aria-hidden="true"><span class="skeleton-line"></span><span class="skeleton-field"></span></div>
       </div>
     </section>
 
-    <section id="tab-mounts" class="panel hidden">
-      <div class="section-head">
-        <h2>Active module mounts</h2>
-        <span class="mono muted" id="mounts-count">0 mounts</span>
-      </div>
-      <div class="list" id="mounts-list">
-        <div class="row skeleton-row"><span class="skeleton-line"></span></div>
-      </div>
+    <section id="tab-mounts" class="panel hidden" role="tabpanel" aria-labelledby="nav-mounts" tabindex="0">
+      <div class="page-head"><div><h1>Mounts</h1><p class="subtitle">Module mounts and daemon diagnostics</p></div></div>
+      <p class="supporting-note" id="mount-engine-note">NoMount uses VFS rules. Zero bind mounts does not mean NoMount is inactive. Check its runtime status to confirm.</p>
+      <div class="section-head"><h2>Active module mounts</h2><span class="muted count" id="mounts-count">Loading</span></div>
+      <div class="list" id="mounts-list" aria-busy="true"><div class="row skeleton-row" aria-hidden="true"><span class="skeleton-line"></span></div></div>
 
-      <div class="section-head">
-        <h2>Daemon log</h2>
-        <button class="btn" id="btn-refresh-logs" type="button">Reload log</button>
-      </div>
-      <pre class="log-box" id="log-box">Loading log...</pre>
+      <div class="section-head"><h2>Daemon log</h2><button class="btn" id="btn-refresh-logs" type="button"><span>Reload log</span></button></div>
+      <pre class="log-box" id="log-box" aria-label="Daemon log" tabindex="0" aria-busy="true">Loading log...</pre>
     </section>
   </main>
-
   <script src="./app.js"></script>
 </body>
 </html>

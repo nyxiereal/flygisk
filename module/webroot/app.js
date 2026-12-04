@@ -38,7 +38,7 @@
     {
       key: "auto_mount_fallback",
       label: "Fallback module mounter",
-      desc: "Mount module system trees when no other KernelSU metamodule is active.",
+      desc: "Apply module system trees when no other KernelSU metamodule is active.",
     },
     {
       key: "debug_log",
@@ -149,24 +149,49 @@
     const badge = document.getElementById("daemon-badge");
     const meta = document.getElementById("header-meta");
     if (!s) {
-      badge.textContent = "UNAVAILABLE";
+      badge.textContent = "Unavailable";
       badge.className = "status-tag err";
       meta.textContent = "Status unavailable";
-      document.getElementById("runtime-grid").textContent = "Status unavailable. Refresh to try again.";
-      document.getElementById("stats-grid").textContent = "Telemetry unavailable.";
-      document.getElementById("config-list").textContent = "Configuration unavailable.";
+      document.getElementById("runtime-grid").innerHTML = `<div class="empty">Status unavailable. Refresh to try again.</div>`;
+      document.getElementById("stats-grid").innerHTML = `<div class="empty">Telemetry unavailable.</div>`;
+      document.getElementById("config-list").innerHTML = `<div class="empty">Configuration unavailable.</div>`;
+      document.getElementById("mount-engine-note").textContent = "Mount engine status is unavailable. NoMount uses VFS rules, so zero bind mounts does not confirm whether it is active.";
       return;
     }
 
     const running = Boolean(s.daemon_running);
-    badge.textContent = running ? "ACTIVE" : "OFFLINE";
+    badge.textContent = running ? "Active" : "Offline";
     badge.className = "status-tag " + (running ? "ok" : "err");
-    meta.textContent = "API v4/v5  |  PID " + (s.daemon_pid || 0);
+    meta.textContent = "Zygisk API v4/v5 · Daemon PID " + (s.daemon_pid || 0);
 
     const z64 = s.zygote64_pid ? "PID " + s.zygote64_pid : "waiting";
     const z32 = s.zygote32_pid ? "PID " + s.zygote32_pid : "waiting";
     const ksuText = s.ksu_version ? "v" + s.ksu_version : "not detected";
-    const metaText = s.active_metamodule || "none (fallback ready)";
+    const metaText = s.active_metamodule || "None";
+    const mountModes = {
+      nomount: "NoMount",
+      nomount_unavailable: "NoMount unavailable",
+      coexist: "External metamodule",
+      disabled: "Disabled",
+      fallback: "Bind mount fallback",
+    };
+    const mountMode = mountModes[s.mount_mode] || s.mount_mode || "Not reported";
+    const nomount = s.nomount;
+    let nomountText = "Not reported";
+    let nomountDetail = "The daemon did not report NoMount status.";
+    if (nomount) {
+      nomountText = nomount.active ? "Active"
+        : !nomount.installed ? "Not installed"
+        : !nomount.enabled ? "Disabled"
+        : !nomount.available ? "Unavailable" : "Inactive";
+      nomountDetail = [
+        nomount.version ? "Version " + nomount.version : "",
+        "Module " + (!nomount.installed ? "not installed" : nomount.enabled ? "enabled" : "disabled"),
+        "Backend " + (nomount.available ? "available" : "unavailable"),
+        nomount.error || "",
+      ].filter(Boolean).join(" · ");
+    }
+    document.getElementById("mount-engine-note").textContent = "Mount engine: " + mountMode + ". NoMount uses VFS rules. Zero bind mounts does not mean NoMount is inactive. Check its reported state in Runtime.";
 
     document.getElementById("runtime-grid").innerHTML = `
       <div class="kv">
@@ -187,7 +212,12 @@
       <div class="kv">
         <span class="k">Metamodule</span>
         <span class="v">${escapeHtml(metaText)}</span>
-        <span class="sub">mount engine ${escapeHtml(s.mount_mode || "coexist")}</span>
+        <span class="sub">Mount engine: ${escapeHtml(mountMode)}</span>
+      </div>
+      <div class="kv">
+        <span class="k">NoMount</span>
+        <span class="v">${escapeHtml(nomountText)}</span>
+        <span class="sub">${escapeHtml(nomountDetail)}</span>
       </div>
     `;
 
@@ -226,10 +256,10 @@
         <div class="row">
           <div class="row-main">
             <div class="row-title">${escapeHtml(item.label)}</div>
-            <div class="row-meta">${escapeHtml(item.desc)}</div>
+            <div class="row-meta" id="config-${item.key}-description">${escapeHtml(item.desc)}</div>
           </div>
-          <button class="toggle ${on ? "on" : ""}" data-cfg-key="${escapeHtml(item.key)}" data-cfg-val="${on ? "0" : "1"}" type="button">
-            ${on ? "ON" : "OFF"}
+          <button class="toggle ${on ? "on" : ""}" data-cfg-key="${escapeHtml(item.key)}" data-cfg-val="${on ? "0" : "1"}" type="button" role="switch" aria-checked="${on}" aria-label="${escapeHtml(item.label)}" aria-describedby="config-${item.key}-description">
+            <span class="switch-handle" aria-hidden="true"></span>
           </button>
         </div>
       `;
@@ -258,13 +288,13 @@
       return `
         <div class="row">
           <div class="row-main">
-            <div class="row-title">${escapeHtml(m.name || m.id)} <span class="mono muted">${escapeHtml(m.version || "")}</span></div>
+            <div class="row-title">${escapeHtml(m.name || m.id)} <span class="muted">${escapeHtml(m.version || "")}</span></div>
             <div class="row-meta">${escapeHtml(m.id)}${m.author ? "  |  " + escapeHtml(m.author) : ""}</div>
             <div class="badges">${badges.join("")}</div>
           </div>
           ${
             canToggle
-              ? `<button class="toggle ${zygOn ? "on" : ""}" data-mod-id="${escapeHtml(m.id)}" data-mod-next="${zygOn ? "off" : "on"}" type="button">${zygOn ? "ON" : "OFF"}</button>`
+              ? `<button class="toggle ${zygOn ? "on" : ""}" data-mod-id="${escapeHtml(m.id)}" data-mod-next="${zygOn ? "off" : "on"}" type="button" role="switch" aria-checked="${zygOn}" aria-label="Zygisk for ${escapeHtml(m.name || m.id)}"><span class="switch-handle" aria-hidden="true"></span></button>`
               : `<span class="badge">N/A</span>`
           }
         </div>
@@ -296,14 +326,14 @@
       return `
         <div class="row">
           <div class="row-main">
-            <div class="row-title mono">${escapeHtml(pkg)}</div>
+            <div class="row-title">${escapeHtml(pkg)}</div>
             <div class="row-meta">policy: ${escapeHtml(pol)}</div>
           </div>
           <select class="select app-policy-select" data-pkg="${escapeHtml(pkg)}" aria-label="Policy for ${escapeHtml(pkg)}">
-            <option value="auto" ${pol === "auto" ? "selected" : ""}>auto</option>
-            <option value="umount" ${pol === "umount" ? "selected" : ""}>umount</option>
-            <option value="stealth_skip" ${pol === "stealth_skip" ? "selected" : ""}>stealth_skip</option>
-            <option value="allow" ${pol === "allow" ? "selected" : ""}>allow</option>
+            <option value="auto" ${pol === "auto" ? "selected" : ""}>Automatic</option>
+            <option value="umount" ${pol === "umount" ? "selected" : ""}>Umount</option>
+            <option value="stealth_skip" ${pol === "stealth_skip" ? "selected" : ""}>Stealth skip</option>
+            <option value="allow" ${pol === "allow" ? "selected" : ""}>Allow</option>
           </select>
         </div>
       `;
@@ -320,7 +350,7 @@
       list.innerHTML = mounts.map((m) => `
         <div class="row">
           <div class="row-main">
-            <div class="row-title mono">${escapeHtml(m.mount_point)}</div>
+            <div class="row-title">${escapeHtml(m.mount_point)}</div>
             <div class="row-meta">${escapeHtml(m.fstype)}  |  source: ${escapeHtml(m.source)}  |  root: ${escapeHtml(m.root)}</div>
           </div>
         </div>
@@ -331,6 +361,8 @@
 
   async function refreshAll() {
     clearBanner();
+    const loading = document.querySelectorAll("#runtime-grid, #stats-grid, #config-list, #modules-list, #apps-list, #mounts-list, #log-box");
+    loading.forEach((el) => el.setAttribute("aria-busy", "true"));
     try {
       const [status, cfg, mods, appsPolicy, mounts, logs] = await Promise.all([
         ctlJson(["status"]),
@@ -364,7 +396,16 @@
       state.status = null;
       showBanner(err.message || String(err), "err");
       renderRuntime();
+      if (!state.config) {
+        ["modules", "apps", "mounts"].forEach((section) => {
+          document.getElementById(section + "-count").textContent = "Unavailable";
+          document.getElementById(section + "-list").innerHTML = `<div class="empty">Data unavailable. Refresh to try again.</div>`;
+        });
+        document.getElementById("log-box").textContent = "Log unavailable. Reload the log to try again.";
+      }
       return false;
+    } finally {
+      loading.forEach((el) => el.setAttribute("aria-busy", "false"));
     }
   }
 
@@ -376,10 +417,25 @@
         const active = t.dataset.tab === target;
         t.classList.toggle("active", active);
         t.setAttribute("aria-selected", active ? "true" : "false");
+        t.tabIndex = active ? 0 : -1;
       });
       document.querySelectorAll(".panel").forEach((p) => {
         p.classList.toggle("hidden", p.id !== "tab-" + target);
       });
+      window.scrollTo(0, 0);
+    });
+    btn.addEventListener("keydown", (ev) => {
+      const tabs = Array.from(document.querySelectorAll(".tab"));
+      const index = tabs.indexOf(btn);
+      let next;
+      if (ev.key === "ArrowRight") next = (index + 1) % tabs.length;
+      else if (ev.key === "ArrowLeft") next = (index + tabs.length - 1) % tabs.length;
+      else if (ev.key === "Home") next = 0;
+      else if (ev.key === "End") next = tabs.length - 1;
+      else return;
+      ev.preventDefault();
+      tabs[next].focus();
+      tabs[next].click();
     });
   });
 

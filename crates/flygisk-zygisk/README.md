@@ -1,8 +1,11 @@
-`flygisk-zygisk` builds `libflygisk.so` and exports `flygisk_entry`.
-The entry function validates the shared entry ABI and returns `-ENOTSUP`
-for valid requests or `-EINVAL` for malformed requests. Loading the library
-does not install hooks or contact a daemon.
+`flygisk-zygisk` builds the Zygisk runtime library, `libflygisk.so`.
+On Android, its constructor activates inside root Zygote processes, contacts
+`flygiskd`, and initializes the runtime hooks. The exported `flygisk_entry`
+validates the shared entry ABI and calls the same runtime initialization path.
 
-This crate does not implement a Zygisk runtime. It does not load modules,
-alter Zygote JNI methods, change mount namespaces, or unload itself.
-Build and symbol-export checks do not establish runtime compatibility.
+The runtime loads selected Zygisk modules and handles their specialization
+callbacks. The KernelSU module's boot script supplies the NativeBridge startup
+property. A metamodule or Flygisk's fallback mounter publishes the libraries.
+
+Build and symbol-export checks do not establish runtime compatibility. Test
+the installed module after reboot on the target Android device.

@@ -10,7 +10,10 @@ import tempfile
 import unittest
 import zipfile
 
-import package
+if __package__:
+    from . import package
+else:
+    import package
 
 SPEC = importlib.util.spec_from_file_location("android_ndk", Path(__file__).with_name("android-ndk.py"))
 ndk = importlib.util.module_from_spec(SPEC)
@@ -54,10 +57,11 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual((self.root / "dist/SHA256SUMS").read_bytes(), sums)
         with zipfile.ZipFile(archive) as output:
             self.assertEqual(output.namelist(), sorted(output.namelist()))
+            self.assertFalse(any(name == "system" or name.startswith("system/") for name in output.namelist()))
             self.assertEqual({entry.date_time for entry in output.infolist()}, {(1980, 1, 1, 0, 0, 0)})
             for name, mode in (("bin/flygiskd", 0o755), ("bin/flygisk-cp32", 0o755),
-                               ("post-fs-data.sh", 0o755), ("system/lib/libflygisk.so", 0o644),
-                               ("system/lib64/libflygisk.so", 0o644), ("LICENSE", 0o644)):
+                               ("post-fs-data.sh", 0o755), ("lib/libflygisk.so", 0o644),
+                               ("lib64/libflygisk.so", 0o644), ("LICENSE", 0o644)):
                 entry = output.getinfo(name)
                 self.assertEqual(stat.S_IMODE(entry.external_attr >> 16), mode)
                 self.assertEqual(output.read(name), (self.root / "dist/stage" / name).read_bytes())
@@ -65,6 +69,13 @@ class ReleaseTests(unittest.TestCase):
                 source = self.root / "LICENSE" if name == "LICENSE" else self.root / "module" / name
                 self.assertEqual(output.read(name), source.read_bytes())
             self.assertIn(b"updateJson=https://github.com/nyxiereal/flygisk/releases/latest/download/update.json\n", output.read("module.prop"))
+
+    def test_archive_rejects_system_overlay_payloads(self):
+        overlay = self.root / "module/system/lib64"
+        overlay.mkdir(parents=True)
+        (overlay / "old.so").write_bytes(b"old")
+        with self.assertRaisesRegex(ValueError, "System overlay"):
+            package.package(self.root)
 
     def test_release_metadata_and_checksums_match_downloads(self):
         archive = package.package(self.root, "example/flygisk", "v0.1.0", epoch=1700000000)

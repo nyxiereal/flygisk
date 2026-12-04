@@ -6,6 +6,9 @@ use std::path::Path;
 
 pub const TRACER_OP_PREPARE: u8 = 1;
 pub const TRACER_OP_RESULT: u8 = 2;
+pub const TRACER_OP_ATTACHED: u8 = 3;
+pub const TRACER_OP_ZYGOTE_PREPARE: u8 = 4;
+pub const TRACER_OP_ZYGOTE_STATE: u8 = 5;
 
 pub const ANDROID_DLEXT_USE_LIBRARY_FD: u64 = 0x10;
 
@@ -13,9 +16,9 @@ pub const ANDROID_DLEXT_USE_LIBRARY_FD: u64 = 0x10;
 /// Note that Bionic defines `RTLD_NOW` and `RTLD_GLOBAL` differently on LP64 vs ILP32.
 pub fn rtld_flags(abi: Abi, global: bool) -> u64 {
     match (abi, global) {
-        (Abi::Arm64, false) => 0x00002,         // RTLD_NOW | RTLD_LOCAL
+        (Abi::Arm64, false) => 0x00002,          // RTLD_NOW | RTLD_LOCAL
         (Abi::Arm64, true) => 0x00002 | 0x00100, // RTLD_NOW | RTLD_GLOBAL
-        (Abi::Arm32, false) => 0x00000,         // RTLD_NOW | RTLD_LOCAL
+        (Abi::Arm32, false) => 0x00000,          // RTLD_NOW | RTLD_LOCAL
         (Abi::Arm32, true) => 0x00000 | 0x00002, // RTLD_NOW | RTLD_GLOBAL
     }
 }
@@ -118,7 +121,7 @@ pub fn parse_cmsg_fds(abi: Abi, buf: &[u8], expected: usize) -> io::Result<Vec<i
             i32::from_le_bytes(buf[8..12].try_into().unwrap()),
         ),
     };
-    if level != libc::SOL_SOCKET || kind != libc::SCM_RIGHTS || cmsg_len < hdr + data_len {
+    if level != libc::SOL_SOCKET || kind != libc::SCM_RIGHTS || cmsg_len != hdr + data_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "missing SCM_RIGHTS file descriptors",
@@ -154,10 +157,14 @@ pub fn parse_proc_maps(text: &str) -> Vec<ProcMapEntry> {
         let mut parts = line.split_whitespace();
         let Some(range) = parts.next() else { continue };
         let Some(perms) = parts.next() else { continue };
-        let Some(off_hex) = parts.next() else { continue };
+        let Some(off_hex) = parts.next() else {
+            continue;
+        };
         let Some(_dev) = parts.next() else { continue };
         let Some(_ino) = parts.next() else { continue };
-        let Some((s_hex, e_hex)) = range.split_once('-') else { continue };
+        let Some((s_hex, e_hex)) = range.split_once('-') else {
+            continue;
+        };
         let (Ok(start), Ok(end), Ok(offset)) = (
             u64::from_str_radix(s_hex, 16),
             u64::from_str_radix(e_hex, 16),
@@ -188,10 +195,7 @@ pub fn resolve_symbol_in_maps(
 ) -> io::Result<u64> {
     let Some(first) = maps.iter().find(|m| {
         !m.path.is_empty()
-            && Path::new(&m.path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                == Some(soname)
+            && Path::new(&m.path).file_name().and_then(|n| n.to_str()) == Some(soname)
     }) else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -229,8 +233,7 @@ pub fn resolve_symbol_from_bytes(
     let sym_vaddr = st_value & !thumb_bit;
 
     let elf = ElfFile::parse(bytes)?;
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }
-        .max(4096) as u64;
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
     let page_mask = page_size.saturating_sub(1);
     let min_vaddr = elf
         .program_headers
@@ -238,9 +241,7 @@ pub fn resolve_symbol_from_bytes(
         .filter(|p| p.kind == 1) // PT_LOAD
         .map(|p| p.virtual_address & !page_mask)
         .min()
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "ELF has no PT_LOAD segments")
-        })?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ELF has no PT_LOAD segments"))?;
     let in_load = elf.program_headers.iter().any(|p| {
         p.kind == 1
             && sym_vaddr >= p.virtual_address
@@ -265,7 +266,9 @@ pub fn resolve_symbol_from_bytes(
     if !executable {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("resolved symbol {symbol} at {runtime_addr:#x} is not in an executable mapping"),
+            format!(
+                "resolved symbol {symbol} at {runtime_addr:#x} is not in an executable mapping"
+            ),
         ));
     }
     Ok(runtime_addr | thumb_bit)
@@ -284,7 +287,10 @@ pub fn patch_breakpoint_bytes(
         (Abi::Arm32, false) => &0xe120_0070u32.to_le_bytes(), // bkpt #0 (ARM)
         (Abi::Arm32, true) => &0xbe00u16.to_le_bytes(),   // bkpt #0 (Thumb)
     };
-    if byte_offset.checked_add(insn.len()).is_none_or(|end| end > orig.len()) {
+    if byte_offset
+        .checked_add(insn.len())
+        .is_none_or(|end| end > orig.len())
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "breakpoint offset exceeds word boundary",

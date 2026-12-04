@@ -7,7 +7,7 @@ pub const MODULE_DIR: &str = "/data/adb/modules/flygisk";
 pub const DATA_DIR: &str = "/data/adb/flygisk";
 pub const MODULES_ROOT: &str = "/data/adb/modules";
 pub const CONFIG_PATH: &str = "/data/adb/flygisk/config.conf";
-pub const CTL_SOCKET_PATH: &str = "/data/adb/flygisk/ctl.sock";
+pub const CTL_ADDRESS_PATH: &str = "/data/adb/flygisk/ctl.addr";
 pub const LOG_PATH: &str = "/data/adb/flygisk/flygisk.log";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

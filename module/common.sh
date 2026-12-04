@@ -1,35 +1,6 @@
 #!/system/bin/sh
 DATA_DIR="${DATA_DIR:-/data/adb/flygisk}"
 FLYGISK_BIN="$MODDIR/bin/flygiskd"
-NATIVE_BRIDGE_PROP=ro.dalvik.vm.native.bridge
-
-fg_run_resetprop() {
-    "$@" 2>/dev/null
-}
-
-fg_resetprop() {
-    for binary in /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop /data/adb/magisk/resetprop resetprop; do
-        fg_run_resetprop "$binary" "$@" && return 0
-    done
-    fg_run_resetprop /data/adb/apd resetprop "$@"
-}
-
-fg_restore_bridge() {
-    current=$(getprop "$NATIVE_BRIDGE_PROP") || return 1
-    [ "$current" = libflygisk.so ] || return 0
-    original=$("$FLYGISK_BIN" boot original-bridge 2>/dev/null) || original=0
-    fg_resetprop "$NATIVE_BRIDGE_PROP" "$original"
-}
-
-fg_arm_bridge() {
-    current=$(getprop "$NATIVE_BRIDGE_PROP") || return 1
-    case "$current" in
-        libflygisk.so) return 0 ;;
-        ''|0) fg_resetprop "$NATIVE_BRIDGE_PROP" libflygisk.so ;;
-        *) return 1 ;;
-    esac
-}
-
 fg_status() {
     timeout 2 "$FLYGISK_BIN" ctl status 2>/dev/null
 }
@@ -76,7 +47,5 @@ fg_stop_daemon() {
 
 fg_fail() {
     "$FLYGISK_BIN" boot fail "$1" >/dev/null 2>&1
-    fg_restore_bridge
     fg_stop_daemon
-    fg_restore_bridge
 }

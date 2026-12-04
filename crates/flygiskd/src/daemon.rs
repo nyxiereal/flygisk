@@ -7,11 +7,9 @@ use flygisk_abi::ipc::*;
 use flygisk_abi::zygisk::{
     PROCESS_GRANTED_ROOT, PROCESS_IS_FIRST_STARTED, PROCESS_IS_MANAGER, PROCESS_ON_DENYLIST,
 };
-use flygisk_abi::EntryArgs;
-use flygisk_ptracer::{InjectionResult, MonitorConfig};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -80,26 +78,74 @@ pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     Ok(credentials.uid)
 }
 
+fn random_socket_address() -> io::Result<String> {
+    let mut random = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let mut address = String::with_capacity(33);
+    address.push('\0');
+    for byte in random {
+        use std::fmt::Write;
+        write!(address, "{byte:02x}").unwrap();
+    }
+    Ok(address)
+}
+
 struct BoundSocket {
     listener: UnixListener,
     path: PathBuf,
 }
 impl BoundSocket {
     fn new(path: PathBuf) -> io::Result<Self> {
-        if fs::symlink_metadata(&path).is_ok() {
-            fs::remove_file(&path)?;
+        let address = random_socket_address()?;
+        let listener = UnixListener::from(bind_unix_listener(address.as_bytes(), true)?);
+        let temporary = path.with_file_name(format!(".ctl-{}.tmp", &address[1..]));
+        let result = (|| {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&temporary)?;
+            file.write_all(&address.as_bytes()[1..])?;
+            file.sync_all()?;
+            fs::rename(&temporary, &path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
         }
-        let listener = UnixListener::bind(&path)?;
-        let result = Self { listener, path };
-        fs::set_permissions(&result.path, fs::Permissions::from_mode(0o600))?;
-        result.listener.set_nonblocking(true)?;
-        Ok(result)
+        result?;
+        Ok(Self { listener, path })
     }
 }
 impl Drop for BoundSocket {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
+}
+
+fn connect_control(path: &Path) -> io::Result<UnixStream> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "invalid control address owner or permissions",
+        ));
+    }
+    let mut address = Vec::new();
+    file.take(34).read_to_end(&mut address)?;
+    if address.len() != 32 || !address.iter().all(u8::is_ascii_hexdigit) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid control address",
+        ));
+    }
+    address.insert(0, 0);
+    let fd = connect_unix(&address)?;
+    Ok(unsafe { UnixStream::from_raw_fd(fd) })
 }
 
 struct Shared {
@@ -127,45 +173,40 @@ fn collect_init_module_mount_points() -> Vec<String> {
     targets
 }
 
-fn sync_ksu_try_umount(shared: &Shared) -> (bool, Vec<String>) {
-    let targets = collect_init_module_mount_points();
-    if targets.is_empty() {
-        return (true, targets);
-    }
-    let pending: Vec<String> = {
-        let Ok(reg) = lock(&shared.registered_umounts) else {
-            return (false, targets);
-        };
-        targets
-            .iter()
-            .filter(|p| !reg.contains(p.as_str()))
-            .cloned()
-            .collect()
-    };
-    if pending.is_empty() {
-        return (true, targets);
-    }
-    let Ok(state) = lock(&shared.state) else {
-        return (false, targets);
-    };
-    let mut newly_added = Vec::new();
-    let mut all_ok = true;
-    for path in &pending {
-        if state.ksu.add_try_umount(Path::new(path)).is_ok() {
-            newly_added.push(path.clone());
-        } else {
-            all_ok = false;
-        }
-    }
-    drop(state);
-    if !newly_added.is_empty() {
-        if let Ok(mut reg) = lock(&shared.registered_umounts) {
-            for p in newly_added {
-                reg.insert(p);
+fn register_umount_targets(
+    targets: Vec<String>,
+    registered: &mut BTreeSet<String>,
+    mut register: impl FnMut(&Path) -> io::Result<()>,
+) -> Vec<String> {
+    targets
+        .into_iter()
+        .filter(|target| {
+            if registered.contains(target) {
+                false
+            } else if register(Path::new(target)).is_ok() {
+                registered.insert(target.clone());
+                false
+            } else {
+                true
             }
-        }
-    }
-    (all_ok, targets)
+        })
+        .collect()
+}
+
+fn sync_ksu_try_umount(shared: &Shared) -> Vec<String> {
+    let targets = collect_init_module_mount_points();
+    let Ok(mut registered) = lock(&shared.registered_umounts) else {
+        return targets;
+    };
+    let Ok(state) = lock(&shared.state) else {
+        return targets
+            .into_iter()
+            .filter(|target| !registered.contains(target))
+            .collect();
+    };
+    register_umount_targets(targets, &mut registered, |path| {
+        state.ksu.add_try_umount(path)
+    })
 }
 
 fn lock<T>(value: &Mutex<T>) -> io::Result<std::sync::MutexGuard<'_, T>> {
@@ -197,7 +238,8 @@ fn dispatch_control(shared: &Shared, reader: &mut WireReader<'_>) -> io::Result<
                 args.first().map(String::as_str),
                 Some("reload" | "module-toggle" | "config-set")
             );
-        let reconcile_cfg = should_reconcile.then(|| (state.paths.log.clone(), state.config.clone()));
+        let reconcile_cfg =
+            should_reconcile.then(|| (state.paths.log.clone(), state.config.clone()));
         let (status, response) = match result {
             Ok(text) => (STATUS_OK, text),
             Err(error) => (STATUS_ERR, error.to_string()),
@@ -205,7 +247,7 @@ fn dispatch_control(shared: &Shared, reader: &mut WireReader<'_>) -> io::Result<
         (status, response, reconcile_cfg)
     };
     if let Some((log_path, cfg)) = reconcile_cfg {
-        init_attach::reconcile_tracer(&shared.init_broker, &shared.state, &log_path, &cfg);
+        init_attach::reconcile_tracer(&shared.init_broker, &shared.state, &log_path, &cfg)?;
         if let Ok(mut st) = lock(&shared.state) {
             st.init_tracer_active = shared.init_broker.is_tracer_alive();
         }
@@ -297,10 +339,8 @@ fn serve_process_session(stream: UnixStream, shared: Arc<Shared>) -> io::Result<
                     if pid > 0 {
                         if abi_bits == 64 {
                             state.zygote64_pid = Some(pid as u32);
-                            shared.zygote64_pid.store(pid as u32, Ordering::SeqCst);
                         } else if abi_bits == 32 {
                             state.zygote32_pid = Some(pid as u32);
-                            shared.zygote32_pid.store(pid as u32, Ordering::SeqCst);
                         }
                     }
                     let _ = control::append_log(
@@ -324,11 +364,16 @@ fn serve_process_session(stream: UnixStream, shared: Arc<Shared>) -> io::Result<
                 let app_data_dir = reader.read_str16()?;
 
                 let pkg = package_from_process(&nice_name, &app_data_dir);
-                let (flags, mut policy_bits, mod_list, want_umount, ksu_umount) = {
+                let (flags, mut policy_bits, mod_list, want_umount) = {
                     let mut state = lock(&shared.state)?;
                     state.root.refresh();
-                    let (granted_root, ksu_umount) = state.root.query_uid_flags(&state.ksu, uid, &nice_name);
-                    let is_manager = !is_system_server && state.root.manager_uid(&state.ksu).is_some_and(|manager| manager % 100000 == uid % 100000);
+                    let (granted_root, ksu_umount) =
+                        state.root.query_uid_flags(&state.ksu, uid, &nice_name);
+                    let is_manager = !is_system_server
+                        && state
+                            .root
+                            .manager_uid(&state.ksu)
+                            .is_some_and(|manager| manager % 100000 == uid % 100000);
                     let app_policy = state.config.app_policy(&pkg);
 
                     let mut flags = state.root.kind.flag();
@@ -363,7 +408,8 @@ fn serve_process_session(stream: UnixStream, shared: Arc<Shared>) -> io::Result<
                     if !is_system_server && app_policy == AppPolicy::StealthSkip {
                         pbits |= POLICY_SKIP_INJECTION;
                     }
-                    let want_umount = !is_system_server && state.config.strict_umount && on_denylist;
+                    let want_umount =
+                        !is_system_server && state.config.strict_umount && on_denylist;
                     if state.config.self_unload {
                         pbits |= POLICY_SELF_UNLOAD;
                     }
@@ -377,8 +423,8 @@ fn serve_process_session(stream: UnixStream, shared: Arc<Shared>) -> io::Result<
                         pbits |= POLICY_DEBUG_LOG;
                     }
 
-                    let scanned = modules::scan(&state.paths.modules, &state.config)
-                        .unwrap_or_default();
+                    let scanned =
+                        modules::scan(&state.paths.modules, &state.config).unwrap_or_default();
                     let active: Vec<modules::Module> = scanned
                         .into_iter()
                         .filter(|m| {
@@ -387,16 +433,16 @@ fn serve_process_session(stream: UnixStream, shared: Arc<Shared>) -> io::Result<
                                 && ((abi_bits == 64 && m.has64) || (abi_bits == 32 && m.has32))
                         })
                         .collect();
-                    (flags, pbits, active, want_umount, ksu_umount)
+                    (flags, pbits, active, want_umount)
                 };
 
-                let mut fallback_umount_targets: Vec<String> = Vec::new();
-                if want_umount {
-                    let (ksu_synced, targets) = sync_ksu_try_umount(&shared);
-                    if !(ksu_umount && ksu_synced) {
-                        policy_bits |= POLICY_UMOUNT;
-                        fallback_umount_targets = targets;
-                    }
+                let fallback_umount_targets = if want_umount {
+                    sync_ksu_try_umount(&shared)
+                } else {
+                    Vec::new()
+                };
+                if !fallback_umount_targets.is_empty() {
+                    policy_bits |= POLICY_UMOUNT;
                 }
 
                 session_modules.clear();
@@ -561,6 +607,88 @@ fn serve_process_session(stream: UnixStream, shared: Arc<Shared>) -> io::Result<
     }
 }
 
+fn monitor_zygotes(shared: Arc<Shared>, stop: Arc<AtomicBool>, log_path: &Path) -> io::Result<()> {
+    use std::time::{Duration, Instant};
+    let mut waiting_since = Instant::now();
+    let mut restart_window = Instant::now();
+    let mut restarts = 0;
+    let mut last_seen = [0; 2];
+    while !stop.load(Ordering::Acquire) {
+        let mut notify_tracer = false;
+        for (index, (bits, slot)) in [(64, &shared.zygote64_pid), (32, &shared.zygote32_pid)]
+            .into_iter()
+            .enumerate()
+        {
+            let pid = slot.load(Ordering::Acquire);
+            if last_seen[index] != 0 && last_seen[index] != pid {
+                flygisk_ptracer::check_restart_budget(
+                    &mut restart_window,
+                    &mut restarts,
+                    Instant::now(),
+                )?;
+                waiting_since = Instant::now();
+            }
+            last_seen[index] = pid;
+            if pid != 0 && !Path::new(&format!("/proc/{pid}")).exists() {
+                if slot
+                    .compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    continue;
+                }
+                flygisk_ptracer::check_restart_budget(
+                    &mut restart_window,
+                    &mut restarts,
+                    Instant::now(),
+                )?;
+                last_seen[index] = 0;
+                waiting_since = Instant::now();
+                notify_tracer = true;
+                let mut state = lock(&shared.state)?;
+                if bits == 64 && state.zygote64_pid == Some(pid) {
+                    state.zygote64_pid = None;
+                    state.zygote64_injected = false;
+                } else if bits == 32 && state.zygote32_pid == Some(pid) {
+                    state.zygote32_pid = None;
+                    state.zygote32_injected = false;
+                }
+                control::append_log(log_path, &format!("zygote{bits} exited pid={pid}"))?;
+            }
+        }
+        if shared.init_broker.missing_zygotes() == 0 {
+            waiting_since = Instant::now();
+        } else if waiting_since.elapsed() >= Duration::from_secs(90) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Zygote did not initialize within 90 seconds",
+            ));
+        }
+        let config = {
+            let state = lock(&shared.state)?;
+            if shared.init_broker.missing_zygotes() != 0
+                || (state.config.init_attach && state.init_targets_configured != 0)
+            {
+                Some(state.config.clone())
+            } else {
+                None
+            }
+        };
+        let tracer_alive = shared.init_broker.is_tracer_alive();
+        if let Some(config) = config {
+            if notify_tracer || !tracer_alive {
+                init_attach::reconcile_tracer(
+                    &shared.init_broker,
+                    &shared.state,
+                    log_path,
+                    &config,
+                )?;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
+}
+
 pub fn run() -> io::Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         return Err(io::Error::new(
@@ -571,32 +699,35 @@ pub fn run() -> io::Result<()> {
     let paths = Paths::default();
     private_dir(&paths.data)?;
     let _lock = daemon_lock(&paths.data)?;
-    let mut random = [0u8; 16];
-    File::open("/dev/urandom")?.read_exact(&mut random)?;
-    let mut process_sock_addr = String::with_capacity(41);
-    process_sock_addr.push('\0');
-    process_sock_addr.push_str("flygisk-");
-    for byte in random {
-        process_sock_addr.push_str(&format!("{byte:02x}"));
+    for stale in [
+        paths.ctl.clone(),
+        paths.data.join("ctl.sock"),
+        paths.data.join("ctl.addr.tmp"),
+    ] {
+        match fs::remove_file(stale) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
-    let mut native_random = [0u8; 16];
-    File::open("/dev/urandom")?.read_exact(&mut native_random)?;
-    let mut native_sock_addr = String::with_capacity(48);
-    native_sock_addr.push('\0');
-    native_sock_addr.push_str("flygisk-native-");
-    for byte in native_random {
-        native_sock_addr.push_str(&format!("{byte:02x}"));
-    }
+    let process_sock_addr = random_socket_address()?;
+    let native_sock_addr = random_socket_address()?;
     let process_socket = bind_unix_listener(process_sock_addr.as_bytes(), true)?;
-    let boot_socket = bind_unix_listener(BOOT_ABSTRACT_SOCK, true)?;
     let native_init_socket = bind_unix_listener(native_sock_addr.as_bytes(), true)?;
-    let control_socket = BoundSocket::new(paths.ctl.clone())?;
+    let property = std::process::Command::new("/system/bin/getprop")
+        .arg("ro.zygote")
+        .output()?;
+    if !property.status.success() {
+        return Err(io::Error::other("cannot read ro.zygote"));
+    }
+    let (expect_64bit, expect_32bit) =
+        flygisk_ptracer::expected_zygotes(&String::from_utf8_lossy(&property.stdout))
+            .ok_or_else(|| io::Error::other("unsupported ro.zygote configuration"))?;
+    let expected_zygotes = u8::from(expect_32bit) | (u8::from(expect_64bit) << 1);
     let mut state = State::load(paths.clone(), true)?;
     let scanned_modules = modules::scan(&paths.modules, &state.config).unwrap_or_default();
     let _ = modules::label_libraries(&scanned_modules);
     for file in [
-        "system/lib64/libflygisk.so",
-        "system/lib/libflygisk.so",
         "lib64/libflygisk.so",
         "lib/libflygisk.so",
         "lib64/libflygisk_native.so",
@@ -625,7 +756,6 @@ pub fn run() -> io::Result<()> {
     let mut companion32 = CompanionSlot::new(exe32, 32);
     state.companion64 = companion64.is_alive().unwrap_or(false);
     state.companion32 = companion32.is_alive().unwrap_or(false);
-    let debug_log = state.config.debug_log;
     let initial_config = state.config.clone();
     control::append_log(
         &paths.log,
@@ -638,7 +768,20 @@ pub fn run() -> io::Result<()> {
     )?;
     let zygote64_pid = Arc::new(AtomicU32::new(0));
     let zygote32_pid = Arc::new(AtomicU32::new(0));
-    let init_broker = Arc::new(InitBroker::new(native_sock_addr));
+    let init_broker = Arc::new(InitBroker::new(
+        native_sock_addr,
+        process_sock_addr.clone(),
+        Arc::clone(&zygote64_pid),
+        Arc::clone(&zygote32_pid),
+        expected_zygotes,
+    ));
+    struct TracerGuard(Arc<InitBroker>);
+    impl Drop for TracerGuard {
+        fn drop(&mut self) {
+            self.0.stop_tracer();
+        }
+    }
+    let _tracer_guard = TracerGuard(Arc::clone(&init_broker));
     let shared = Arc::new(Shared {
         state: Arc::new(Mutex::new(state)),
         companion64: Mutex::new(companion64),
@@ -651,7 +794,6 @@ pub fn run() -> io::Result<()> {
         zygote32_pid: Arc::clone(&zygote32_pid),
     });
     let _ = sync_ksu_try_umount(&shared);
-    init_attach::reconcile_tracer(&shared.init_broker, &shared.state, &paths.log, &initial_config);
 
     STOP.store(false, Ordering::Relaxed);
     let mut old_int: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -682,51 +824,14 @@ pub fn run() -> io::Result<()> {
     }
     let _signals = Signals(old_int, old_term);
 
-    // Spawn NativeBridge / zygote coordinator thread.
-    let monitor_stop = Arc::new(AtomicBool::new(false));
-    let monitor_stop_thread = Arc::clone(&monitor_stop);
-    let monitor_shared = Arc::clone(&shared);
-    let log_path_for_monitor = paths.log.clone();
-    let sock_bytes = process_sock_addr.as_bytes().to_vec();
-    let zygote_property = std::process::Command::new("/system/bin/getprop").arg("ro.zygote").output()?;
-    let (expect_64bit, expect_32bit) = flygisk_ptracer::expected_zygotes(&String::from_utf8_lossy(&zygote_property.stdout))
-        .ok_or_else(|| io::Error::other("unsupported ro.zygote configuration"))?;
-    let monitor_handle = std::thread::Builder::new()
-        .name("flygisk-monitor".into())
-        .spawn(move || {
-            let cfg = MonitorConfig {
-                library64: Path::new(MODULE_DIR).join("system/lib64/libflygisk.so"),
-                library32: Path::new(MODULE_DIR).join("system/lib/libflygisk.so"),
-                entry_args: EntryArgs::new(64, &sock_bytes, debug_log),
-                zygote64_pid,
-                zygote32_pid,
-                expect_64bit,
-                expect_32bit,
-            };
-            let log_cb = log_path_for_monitor.clone();
-            let cb_shared = Arc::clone(&monitor_shared);
-            let res = flygisk_ptracer::monitor_init(cfg, monitor_stop_thread, move |ev: InjectionResult| {
-                if let Ok(mut st) = cb_shared.state.lock() {
-                    if ev.abi_bits == 64 {
-                        st.zygote64_pid = Some(ev.pid);
-                        st.zygote64_injected = ev.result.is_ok();
-                    } else if ev.abi_bits == 32 {
-                        st.zygote32_pid = Some(ev.pid);
-                        st.zygote32_injected = ev.result.is_ok();
-                    }
-                }
-                let msg = match ev.result {
-                    Ok(()) => format!("zygote{} active pid={}", ev.abi_bits, ev.pid),
-                    Err(e) => format!("zygote{} failed pid={}: {e}", ev.abi_bits, ev.pid),
-                };
-                let _ = control::append_log(&log_cb, &msg);
-            });
-            if let Err(e) = res {
-                let _ = control::append_log(&log_path_for_monitor, &format!("monitor exited: {e}"));
-                let _ = crate::boot::command(&["fail".into(), format!("Zygote monitor failed: {e}")]);
-                STOP.store(true, Ordering::Relaxed);
-            }
-        })?;
+    init_attach::reconcile_tracer(
+        &shared.init_broker,
+        &shared.state,
+        &paths.log,
+        &initial_config,
+    )?;
+    // Publish control only after init-tracer has confirmed its PID 1 attachment.
+    let control_socket = BoundSocket::new(paths.ctl.clone())?;
 
     let pid_path = paths.data.join("flygiskd.pid");
     let mut pid_file = OpenOptions::new()
@@ -748,6 +853,26 @@ pub fn run() -> io::Result<()> {
     }
     let _pid_file = PidFile(pid_path);
 
+    let monitor_stop = Arc::new(AtomicBool::new(false));
+    let monitor_stop_thread = Arc::clone(&monitor_stop);
+    let monitor_shared = Arc::clone(&shared);
+    let log_path_for_monitor = paths.log.clone();
+    let monitor_handle = std::thread::Builder::new()
+        .name("flygisk-monitor".into())
+        .spawn(move || {
+            if let Err(error) =
+                monitor_zygotes(monitor_shared, monitor_stop_thread, &log_path_for_monitor)
+            {
+                let _ =
+                    control::append_log(&log_path_for_monitor, &format!("monitor exited: {error}"));
+                let _ = crate::boot::command(&[
+                    "fail".into(),
+                    format!("Zygote monitor failed: {error}"),
+                ]);
+                STOP.store(true, Ordering::Relaxed);
+            }
+        })?;
+
     let mut polls = [
         libc::pollfd {
             fd: control_socket.listener.as_raw_fd(),
@@ -756,11 +881,6 @@ pub fn run() -> io::Result<()> {
         },
         libc::pollfd {
             fd: process_socket.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: boot_socket.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         },
@@ -795,10 +915,7 @@ pub fn run() -> io::Result<()> {
                 }
             }
         }
-        for (idx, sock_fd) in [
-            (1usize, process_socket.as_raw_fd()),
-            (2usize, boot_socket.as_raw_fd()),
-        ] {
+        for (idx, sock_fd) in [(1usize, process_socket.as_raw_fd())] {
             if polls[idx].revents & libc::POLLIN != 0 {
                 match accept_unix(sock_fd) {
                     Ok(client_fd) => {
@@ -809,18 +926,20 @@ pub fn run() -> io::Result<()> {
                             .name("flygisk-ipc".into())
                             .spawn(move || {
                                 if let Err(err) = serve_process_session(stream, s) {
-                                    let _ = control::append_log(&log_p, &format!("ipc failed: {err}"));
+                                    let _ =
+                                        control::append_log(&log_p, &format!("ipc failed: {err}"));
                                 }
                             });
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                     Err(error) => {
-                        let _ = control::append_log(&paths.log, &format!("ipc accept error: {error}"));
+                        let _ =
+                            control::append_log(&paths.log, &format!("ipc accept error: {error}"));
                     }
                 }
             }
         }
-        if polls[3].revents & libc::POLLIN != 0 {
+        if polls[2].revents & libc::POLLIN != 0 {
             match accept_unix(native_init_socket.as_raw_fd()) {
                 Ok(client_fd) => {
                     let stream = UnixStream::from(client_fd);
@@ -829,9 +948,11 @@ pub fn run() -> io::Result<()> {
                     let _ = std::thread::Builder::new()
                         .name("flygisk-native-init".into())
                         .spawn(move || {
-                            if let Err(err) =
-                                init_attach::serve_native_init_session(stream, broker, log_p.clone())
-                            {
+                            if let Err(err) = init_attach::serve_native_init_session(
+                                stream,
+                                broker,
+                                log_p.clone(),
+                            ) {
                                 let _ = control::append_log(
                                     &log_p,
                                     &format!("native-init session failed: {err}"),
@@ -850,15 +971,15 @@ pub fn run() -> io::Result<()> {
         }
     }
 
-    shared.init_broker.stop_tracer();
     monitor_stop.store(true, Ordering::SeqCst);
     let _ = monitor_handle.join();
+    shared.init_broker.stop_tracer();
     control::append_log(&paths.log, "daemon stopped")
 }
 
 pub fn ctl(args: &[String]) -> io::Result<String> {
     let paths = Paths::default();
-    match UnixStream::connect(&paths.ctl) {
+    match connect_control(&paths.ctl) {
         Ok(stream) => {
             if peer_uid(&stream)? != 0 {
                 return Err(io::Error::new(
@@ -914,6 +1035,59 @@ pub fn ctl(args: &[String]) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_failed_ksu_registrations_need_fallback_and_are_retried() {
+        let mut registered = BTreeSet::from(["/known".into()]);
+        let targets = vec!["/known".into(), "/accepted".into(), "/failed".into()];
+        let mut called = Vec::new();
+        let fallback = register_umount_targets(targets.clone(), &mut registered, |path| {
+            called.push(path.to_path_buf());
+            if path == Path::new("/failed") {
+                Err(io::Error::other("registration failed"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(fallback, ["/failed"]);
+        assert_eq!(called, [Path::new("/accepted"), Path::new("/failed")]);
+        called.clear();
+        assert!(register_umount_targets(targets, &mut registered, |path| {
+            called.push(path.to_path_buf());
+            Ok(())
+        })
+        .is_empty());
+        assert_eq!(called, [Path::new("/failed")]);
+    }
+
+    #[test]
+    fn control_address_is_private_atomic_and_removed_with_the_listener() {
+        let address = random_socket_address().unwrap();
+        assert_eq!(address.len(), 33);
+        assert_eq!(address.as_bytes()[0], 0);
+        assert!(address.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit));
+        let directory = std::env::temp_dir().join(format!("flygisk-ctl-{}", &address[1..]));
+        fs::create_dir(&directory).unwrap();
+        private_dir(&directory).unwrap();
+        assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o777, 0o700);
+        let path = directory.join("ctl.addr");
+        {
+            let socket = BoundSocket::new(path.clone()).unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+            let mut stored = fs::read(&path).unwrap();
+            assert_eq!(stored.len(), 32);
+            assert!(stored.iter().all(u8::is_ascii_hexdigit));
+            stored.insert(0, 0);
+            let client = unsafe { UnixStream::from_raw_fd(connect_unix(&stored).unwrap()) };
+            let (server, _) = socket.listener.accept().unwrap();
+            assert_eq!(peer_uid(&client).unwrap(), unsafe { libc::geteuid() });
+            drop(server);
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        }
+        assert!(!path.exists());
+        fs::remove_dir(directory).unwrap();
+    }
+
     #[test]
     fn peer_credentials_come_from_kernel() {
         let (one, _two) = UnixStream::pair().unwrap();

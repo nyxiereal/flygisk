@@ -28,7 +28,7 @@ impl Default for Paths {
             config: config::CONFIG_PATH.into(),
             log: config::LOG_PATH.into(),
             packages: "/data/system/packages.list".into(),
-            ctl: config::CTL_SOCKET_PATH.into(),
+            ctl: config::CTL_ADDRESS_PATH.into(),
         }
     }
 }
@@ -582,7 +582,7 @@ mod tests {
             config: data.join("config.conf"),
             log: data.join("log"),
             packages: data.join("packages.list"),
-            ctl: data.join("ctl.sock"),
+            ctl: data.join("ctl.addr"),
             data: data.clone(),
         };
         fs::create_dir_all(paths.modules.join("example/zygisk")).unwrap();

@@ -11,7 +11,7 @@ case "$ARCH" in
     arm64) ;;
     arm)
         cp "$MODPATH/bin/flygisk-cp32" "$MODPATH/bin/flygiskd" || abort "! Missing ARM daemon"
-        rm -rf "$MODPATH/system/lib64"
+        rm -rf "$MODPATH/lib64"
         ;;
     *) abort "! Flygisk supports arm64 and arm (detected: $ARCH)" ;;
 esac
@@ -33,7 +33,7 @@ else
     abort "! Install Flygisk through KernelSU, APatch or Magisk"
 fi
 
-sed -i "s/^allow zygote su unix_stream_socket/allow zygote $ROOT_DOMAIN unix_stream_socket/" "$MODPATH/sepolicy.rule" || abort "! Cannot configure SELinux policy"
+sed -i "s/^allow zygote su /allow zygote $ROOT_DOMAIN /" "$MODPATH/sepolicy.rule" || abort "! Cannot configure SELinux policy"
 
 ui_print "- Installing Flygisk ($ARCH)"
 ui_print "- Root manager: $ROOT_MANAGER"
@@ -51,11 +51,11 @@ set_perm "$MODPATH/bin/flygiskd" 0 0 0755
 [ -f "$MODPATH/common.sh" ] && set_perm "$MODPATH/common.sh" 0 0 0755
 [ -f "$MODPATH/boot-completed.sh" ] && set_perm "$MODPATH/boot-completed.sh" 0 0 0755
 
-if [ -f "$MODPATH/system/lib64/libflygisk.so" ]; then
-    set_perm "$MODPATH/system/lib64/libflygisk.so" 0 0 0644 u:object_r:system_lib_file:s0
+if [ -f "$MODPATH/lib64/libflygisk.so" ]; then
+    set_perm "$MODPATH/lib64/libflygisk.so" 0 0 0644 u:object_r:system_lib_file:s0
 fi
-if [ -f "$MODPATH/system/lib/libflygisk.so" ]; then
-    set_perm "$MODPATH/system/lib/libflygisk.so" 0 0 0644 u:object_r:system_lib_file:s0
+if [ -f "$MODPATH/lib/libflygisk.so" ]; then
+    set_perm "$MODPATH/lib/libflygisk.so" 0 0 0644 u:object_r:system_lib_file:s0
 fi
 
 ui_print "- Flygisk installed. Reboot to start Zygisk runtime."

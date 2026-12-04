@@ -1,11 +1,11 @@
 `flygisk-zygisk` builds the Zygisk runtime library, `libflygisk.so`.
-On Android, its constructor activates inside root Zygote processes, contacts
-`flygiskd`, and initializes the runtime hooks. The exported `flygisk_entry`
-validates the shared entry ABI and calls the same runtime initialization path.
+The Zygote loader calls the exported `flygisk_entry` with `EntryArgs`.
+This entrypoint validates the shared ABI, initializes the runtime hooks, and
+contacts `flygiskd` using the supplied per-boot socket address. Loading the
+library alone does not initialize the runtime.
 
 The runtime loads selected Zygisk modules and handles their specialization
-callbacks. The KernelSU module's boot script supplies the NativeBridge startup
-property. A metamodule or Flygisk's fallback mounter publishes the libraries.
+callbacks. The loader owns the library reference that child teardown closes.
 
 The runtime requires Android 11 or later. Android 10 returns `ENOTSUP` before
 installing hooks. Unknown app or server JNI signatures produce an Android log
@@ -13,7 +13,9 @@ diagnostic and prevent the daemon's Zygote-ready event. A successful direct
 entry reports hook installation, not completed JNI registration.
 
 Runtime state belongs to the thread that initializes Zygote and its forked
-copy. State-dependent module API calls on other threads return their failure
+copy. Static storage records the owner process and thread without TLS or a
+thread destructor. Supported fork hooks transfer ownership to the child thread.
+State-dependent module API calls on other threads return their failure
 or empty result. Runtime access uses short checked borrows. No borrow survives
 an ART, module, loader or fork call. Initialization becomes successful only
 after required hooks install. An installation error restores installed hooks

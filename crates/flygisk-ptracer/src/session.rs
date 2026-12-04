@@ -5,6 +5,7 @@ use crate::abi_layout::{
 use crate::regs::{get_regs, read_mem, set_regs, write_mem, TargetRegs};
 use crate::Abi;
 use flygisk_abi::ipc::make_sockaddr_un;
+use flygisk_abi::EntryArgs;
 use flygisk_native_common::NATIVE_INIT_TOKEN_LEN;
 use std::fs;
 use std::io;
@@ -16,14 +17,15 @@ const MSG_NOSIGNAL_U64: u64 = libc::MSG_NOSIGNAL as u64;
 const MSG_CMSG_CLOEXEC_U64: u64 = libc::MSG_CMSG_CLOEXEC as u64;
 
 // Fixed offsets within the 1024-byte stack scratch window below the child's original SP.
-const OFF_SUN: u64 = 0;       // up to 110 bytes
-const OFF_TOKEN: u64 = 128;   // 32 bytes
-const OFF_BYTE: u64 = 160;    // 8 bytes (1-byte recvmsg iov payload)
-const OFF_IOV: u64 = 176;     // 16 bytes
-const OFF_MSG: u64 = 192;     // 56 bytes
-const OFF_CMSG: u64 = 256;    // 64 bytes
-const OFF_EXT: u64 = 320;     // 64 bytes
-const OFF_STR: u64 = 384;     // 128 bytes
+const OFF_SUN: u64 = 0; // up to 110 bytes
+const OFF_TOKEN: u64 = 128; // 32 bytes
+const OFF_BYTE: u64 = 160; // 8 bytes (1-byte recvmsg iov payload)
+const OFF_IOV: u64 = 176; // 16 bytes
+const OFF_MSG: u64 = 192; // 56 bytes
+const OFF_CMSG: u64 = 256; // 64 bytes
+const OFF_EXT: u64 = 320; // 64 bytes
+const OFF_ARGS: u64 = 512;
+const OFF_STR: u64 = 384; // 128 bytes
 
 #[derive(Clone, Debug)]
 pub struct SavedBreakpoint {
@@ -50,6 +52,21 @@ impl SavedBreakpoint {
     pub fn restore(&self, pid: libc::pid_t) -> io::Result<()> {
         write_mem(pid, self.aligned_addr, &self.original_word)
     }
+
+    fn page_range(&self, page_size: u64) -> io::Result<(u64, u64)> {
+        if page_size == 0 {
+            return Err(io::Error::other("invalid system page size"));
+        }
+        let start = self.aligned_addr / page_size * page_size;
+        let end = self
+            .aligned_addr
+            .checked_add(self.original_word.len() as u64)
+            .and_then(|end| end.checked_add(page_size - 1))
+            .ok_or_else(|| io::Error::other("breakpoint page range overflow"))?
+            / page_size
+            * page_size;
+        Ok((start, end - start))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +76,7 @@ struct RemoteSymbols {
     send: u64,
     recvmsg: u64,
     close: u64,
+    madvise: u64,
     android_dlopen_ext: u64,
     dlsym: u64,
 }
@@ -73,7 +91,13 @@ impl RemoteSymbols {
             send: resolve_symbol_in_maps(&maps, "libc.so", "send", abi)?,
             recvmsg: resolve_symbol_in_maps(&maps, "libc.so", "recvmsg", abi)?,
             close: resolve_symbol_in_maps(&maps, "libc.so", "close", abi)?,
-            android_dlopen_ext: resolve_symbol_in_maps(&maps, "libdl.so", "android_dlopen_ext", abi)?,
+            madvise: resolve_symbol_in_maps(&maps, "libc.so", "madvise", abi)?,
+            android_dlopen_ext: resolve_symbol_in_maps(
+                &maps,
+                "libdl.so",
+                "android_dlopen_ext",
+                abi,
+            )?,
             dlsym: resolve_symbol_in_maps(&maps, "libdl.so", "dlsym", abi)?,
         })
     }
@@ -85,12 +109,15 @@ enum Step {
     Connect,
     SendToken,
     RecvHostFds,
+    CloseSocket,
+    LoadZygote,
     LoadShadowhook,
     LoadHost,
     CloseFd(usize),
     ResolveAttach,
     CallAttach,
     AbortClose,
+    CleanPage,
 }
 
 pub enum StepOutcome {
@@ -111,12 +138,14 @@ pub struct AttachSession {
     syms: RemoteSymbols,
     sock_addr: Vec<u8>,
     token: [u8; NATIVE_INIT_TOKEN_LEN],
+    pub entry_args: Option<EntryArgs>,
     step: Step,
     sock_fd: i32,
     host_fds: [i32; 3],
     host_handle: u64,
     abort_fds: Vec<i32>,
     abort_error: Option<String>,
+    completion: Option<Result<String, String>>,
 }
 
 impl AttachSession {
@@ -128,6 +157,7 @@ impl AttachSession {
         breakpoint: SavedBreakpoint,
         sock_addr: Vec<u8>,
         token: [u8; NATIVE_INIT_TOKEN_LEN],
+        entry_args: Option<EntryArgs>,
         started: Instant,
     ) -> io::Result<Self> {
         let saved_regs = get_regs(pid, abi)?;
@@ -146,24 +176,78 @@ impl AttachSession {
             syms,
             sock_addr,
             token,
+            entry_args,
             step: Step::Socket,
             sock_fd: -1,
             host_fds: [-1, -1, -1],
             host_handle: 0,
             abort_fds: Vec::new(),
             abort_error: None,
+            completion: None,
         };
-        session.dispatch(pid, syms.socket, &[libc::AF_UNIX as u64, SOCK_STREAM_CLOEXEC, 0])?;
+        session.dispatch(
+            pid,
+            syms.socket,
+            &[libc::AF_UNIX as u64, SOCK_STREAM_CLOEXEC, 0],
+        )?;
         Ok(session)
     }
 
     pub fn restore_and_finish(&self, pid: libc::pid_t) -> io::Result<()> {
-        self.breakpoint.restore(pid)?;
+        self.restore_breakpoint_only(pid)?;
         set_regs(pid, &self.saved_regs)
     }
 
     pub fn restore_breakpoint_only(&self, pid: libc::pid_t) -> io::Result<()> {
-        self.breakpoint.restore(pid)
+        if !self.is_cleaning_page() {
+            self.breakpoint.restore(pid)?;
+        }
+        Ok(())
+    }
+
+    pub fn is_cleaning_page(&self) -> bool {
+        self.step == Step::CleanPage
+    }
+
+    fn finish(&mut self, pid: libc::pid_t, result: Result<String, String>) -> StepOutcome {
+        if let Err(error) = self.restore_breakpoint_only(pid) {
+            return StepOutcome::AbortKill(format!(
+                "restore failed for {}: {error}",
+                self.exe.display()
+            ));
+        }
+        self.step = Step::CleanPage;
+        self.completion = Some(result);
+        let dispatch = || -> io::Result<()> {
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if page_size <= 0 {
+                return Err(io::Error::other("cannot determine system page size"));
+            }
+            let (page_start, page_len) = self.breakpoint.page_range(page_size as u64)?;
+            // Return to an invalid PC so the restored entry instruction never runs here.
+            let next = self.saved_regs.prepare_call(
+                self.syms.madvise,
+                0,
+                self.call_sp,
+                &[page_start, page_len, libc::MADV_DONTNEED as u64],
+            );
+            set_regs(pid, &next)
+        };
+        if dispatch().is_ok() {
+            StepOutcome::Continue
+        } else {
+            self.finish_clean_page(pid)
+        }
+    }
+
+    fn finish_clean_page(&mut self, pid: libc::pid_t) -> StepOutcome {
+        match set_regs(pid, &self.saved_regs) {
+            Ok(()) => StepOutcome::Done(self.completion.take().expect("pending attach completion")),
+            Err(error) => StepOutcome::AbortKill(format!(
+                "register restore failed for {}: {error}",
+                self.exe.display()
+            )),
+        }
     }
 
     fn dispatch(&self, pid: libc::pid_t, func: u64, args: &[u64]) -> io::Result<()> {
@@ -210,15 +294,17 @@ impl AttachSession {
     }
 
     pub fn on_trap(&mut self, pid: libc::pid_t) -> StepOutcome {
+        if self.is_cleaning_page() {
+            return self.finish_clean_page(pid);
+        }
         if self.step == Step::AbortClose {
             if let Some(fd) = self.abort_fds.pop() {
                 return match self.dispatch(pid, self.syms.close, &[fd as u64]) {
                     Ok(()) => StepOutcome::Continue,
                     Err(close_err) => {
-                        let msg = self
-                            .abort_error
-                            .take()
-                            .unwrap_or_else(|| format!("attach aborted for {}", self.exe.display()));
+                        let msg = self.abort_error.take().unwrap_or_else(|| {
+                            format!("attach aborted for {}", self.exe.display())
+                        });
                         StepOutcome::AbortKill(format!("{msg}; cleanup close failed: {close_err}"))
                     }
                 };
@@ -227,12 +313,7 @@ impl AttachSession {
                 .abort_error
                 .take()
                 .unwrap_or_else(|| format!("attach aborted for {}", self.exe.display()));
-            return match self.restore_and_finish(pid) {
-                Ok(()) => StepOutcome::Done(Err(msg)),
-                Err(restore_err) => {
-                    StepOutcome::AbortKill(format!("{msg}; restore failed: {restore_err}"))
-                }
-            };
+            return self.finish(pid, Err(msg));
         }
 
         match self.advance(pid) {
@@ -250,17 +331,12 @@ impl AttachSession {
                     self.step = Step::AbortClose;
                     return match self.dispatch(pid, self.syms.close, &[first_fd as u64]) {
                         Ok(()) => StepOutcome::Continue,
-                        Err(close_err) => {
-                            StepOutcome::AbortKill(format!("{msg}; cleanup close failed: {close_err}"))
-                        }
+                        Err(close_err) => StepOutcome::AbortKill(format!(
+                            "{msg}; cleanup close failed: {close_err}"
+                        )),
                     };
                 }
-                match self.restore_and_finish(pid) {
-                    Ok(()) => StepOutcome::Done(Err(msg)),
-                    Err(restore_err) => {
-                        StepOutcome::AbortKill(format!("{msg}; restore failed: {restore_err}"))
-                    }
-                }
+                self.finish(pid, Err(msg))
             }
         }
     }
@@ -312,9 +388,12 @@ impl AttachSession {
             Step::SendToken => {
                 let sent = regs.ret_i32();
                 if sent as usize != self.token.len() {
-                    return Err(io::Error::other(format!("remote token send failed: {sent}")));
+                    return Err(io::Error::other(format!(
+                        "remote token send failed: {sent}"
+                    )));
                 }
-                let space = cmsg_space_fds(self.abi, 3);
+                let count = if self.entry_args.is_some() { 1 } else { 3 };
+                let space = cmsg_space_fds(self.abi, count);
                 let (iov, msg) = encode_iovec_msghdr(
                     self.abi,
                     self.scratch + OFF_BYTE,
@@ -343,9 +422,16 @@ impl AttachSession {
                 if n != 1 {
                     return Err(io::Error::other(format!("remote recvmsg failed: {n}")));
                 }
-                let space = cmsg_space_fds(self.abi, 3);
+                let count = if self.entry_args.is_some() { 1 } else { 3 };
+                let space = cmsg_space_fds(self.abi, count);
                 let cmsg = read_mem(pid, self.scratch + OFF_CMSG, space)?;
-                let fds = parse_cmsg_fds(self.abi, &cmsg, 3)?;
+                let fds = parse_cmsg_fds(self.abi, &cmsg, count)?;
+                if self.entry_args.is_some() {
+                    self.host_fds[2] = fds[0];
+                    self.dispatch(pid, self.syms.close, &[self.sock_fd as u64])?;
+                    self.step = Step::CloseSocket;
+                    return Ok(StepOutcome::Continue);
+                }
                 // host_fds[0] = libshadowhook_nothing.so (passed to flygisk_native_attach for
                 // fresh ShadowHook soinfo scanning); host_fds[1..=2] = shadowhook + native host.
                 self.host_fds = [fds[0], fds[1], fds[2]];
@@ -353,9 +439,28 @@ impl AttachSession {
                 self.stage_dlopen(pid, b"libshadowhook.so", self.host_fds[1], true)?;
                 Ok(StepOutcome::Continue)
             }
+            Step::CloseSocket => {
+                self.sock_fd = -1;
+                self.step = Step::LoadZygote;
+                self.stage_dlopen(pid, b"libji.so", self.host_fds[2], false)?;
+                Ok(StepOutcome::Continue)
+            }
+            Step::LoadZygote => {
+                self.host_handle = regs.ret_val();
+                if self.host_handle == 0 {
+                    return Err(io::Error::other(
+                        "android_dlopen_ext(zygote library) returned null",
+                    ));
+                }
+                self.dispatch(pid, self.syms.close, &[self.host_fds[2] as u64])?;
+                self.step = Step::CloseFd(2);
+                Ok(StepOutcome::Continue)
+            }
             Step::LoadShadowhook => {
                 if regs.ret_val() == 0 {
-                    return Err(io::Error::other("android_dlopen_ext(libshadowhook.so) returned null"));
+                    return Err(io::Error::other(
+                        "android_dlopen_ext(libshadowhook.so) returned null",
+                    ));
                 }
                 self.step = Step::LoadHost;
                 self.stage_dlopen(pid, b"libflygisk_native.so", self.host_fds[2], false)?;
@@ -364,7 +469,9 @@ impl AttachSession {
             Step::LoadHost => {
                 let handle = regs.ret_val();
                 if handle == 0 {
-                    return Err(io::Error::other("android_dlopen_ext(libflygisk_native.so) returned null"));
+                    return Err(io::Error::other(
+                        "android_dlopen_ext(libflygisk_native.so) returned null",
+                    ));
                 }
                 self.host_handle = handle;
                 // Close host_fds[1] and host_fds[2]; keep host_fds[0] for flygisk_native_attach.
@@ -380,7 +487,12 @@ impl AttachSession {
                     self.dispatch(pid, self.syms.close, &[fd as u64])?;
                     self.step = Step::CloseFd(i + 1);
                 } else {
-                    write_mem(pid, self.scratch + OFF_STR, b"flygisk_native_attach\0")?;
+                    let symbol: &[u8] = if self.entry_args.is_some() {
+                        b"flygisk_entry\0"
+                    } else {
+                        b"flygisk_native_attach\0"
+                    };
+                    write_mem(pid, self.scratch + OFF_STR, symbol)?;
                     self.dispatch(
                         pid,
                         self.syms.dlsym,
@@ -393,7 +505,14 @@ impl AttachSession {
             Step::ResolveAttach => {
                 let entry_fn = regs.ret_val();
                 if entry_fn == 0 {
-                    return Err(io::Error::other("dlsym(flygisk_native_attach) returned null"));
+                    return Err(io::Error::other("dlsym(attach entry) returned null"));
+                }
+                if let Some(mut args) = self.entry_args {
+                    args.self_handle = self.host_handle;
+                    write_mem(pid, self.scratch + OFF_ARGS, &args.encode())?;
+                    self.dispatch(pid, entry_fn, &[self.scratch + OFF_ARGS])?;
+                    self.step = Step::CallAttach;
+                    return Ok(StepOutcome::Continue);
                 }
                 let sock = self.sock_fd;
                 let nothing_fd = self.host_fds[0];
@@ -406,21 +525,59 @@ impl AttachSession {
             }
             Step::CallAttach => {
                 let rc = regs.ret_i32();
-                self.restore_and_finish(pid)?;
-                if rc == 0 {
-                    Ok(StepOutcome::Done(Ok(format!(
+                let result = if rc == 0 {
+                    Ok(format!(
                         "attached abi={} exe={}",
                         self.abi.bits(),
                         self.exe.display()
-                    ))))
+                    ))
                 } else {
-                    Ok(StepOutcome::Done(Err(format!(
-                        "flygisk_native_attach returned {rc} for {}",
+                    Err(format!(
+                        "attach entry returned {rc} for {}",
                         self.exe.display()
-                    ))))
-                }
+                    ))
+                };
+                Ok(self.finish(pid, result))
             }
-            Step::AbortClose => unreachable!(),
+            Step::AbortClose | Step::CleanPage => unreachable!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breakpoint_page_range_covers_the_restored_span() {
+        for (addr, len, page_size, expected) in [
+            (0x1234, 8, 4096, (0x1000, 0x1000)),
+            (0x1ff8, 8, 4096, (0x1000, 0x1000)),
+            (0x1ffc, 8, 4096, (0x1000, 0x2000)),
+            (0x4000, 4, 16384, (0x4000, 0x4000)),
+            (0x3ffc, 8, 16384, (0, 0x8000)),
+            (0x12340, 8, 65536, (0x10000, 0x10000)),
+        ] {
+            let breakpoint = SavedBreakpoint {
+                aligned_addr: addr,
+                original_word: vec![0; len],
+            };
+            assert_eq!(breakpoint.page_range(page_size).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn breakpoint_page_range_rejects_invalid_size_and_overflow() {
+        let breakpoint = SavedBreakpoint {
+            aligned_addr: u64::MAX - 7,
+            original_word: vec![0; 8],
+        };
+        assert!(breakpoint.page_range(0).is_err());
+        assert!(breakpoint.page_range(4096).is_err());
+        let breakpoint = SavedBreakpoint {
+            aligned_addr: u64::MAX - 15,
+            original_word: vec![0; 8],
+        };
+        assert!(breakpoint.page_range(4096).is_err());
     }
 }

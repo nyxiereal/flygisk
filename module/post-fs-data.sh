@@ -3,14 +3,13 @@ MODDIR="${0%/*}"
 . "$MODDIR/common.sh"
 
 if ! "$FLYGISK_BIN" boot begin >/dev/null 2>&1; then
-    fg_restore_bridge
     exit 1
 fi
 
 # Keep libraries labeled as system_lib_file for Enforcing SELinux.
 for lib in \
-    "$MODDIR/system/lib64/libflygisk.so" \
-    "$MODDIR/system/lib/libflygisk.so" \
+    "$MODDIR/lib64/libflygisk.so" \
+    "$MODDIR/lib/libflygisk.so" \
     "$MODDIR/lib64/libflygisk_native.so" \
     "$MODDIR/lib64/libshadowhook.so" \
     "$MODDIR/lib64/libshadowhook_nothing.so" \
@@ -34,7 +33,7 @@ while ! fg_running; do
     "$FLYGISK_BIN" daemon </dev/null >/dev/null 2>&1 &
     started_pid=$!
     startup_count=0
-    while [ "$startup_count" -lt 3 ] && ! fg_running; do
+    while [ "$startup_count" -lt 50 ] && ! fg_running; do
         kill -0 "$started_pid" 2>/dev/null || break
         sleep 0.2
         startup_count=$((startup_count + 1))
@@ -48,11 +47,6 @@ if "$FLYGISK_BIN" boot ready >/dev/null 2>&1; then
     exit 0
 fi
 if ! "$FLYGISK_BIN" boot check >/dev/null 2>&1; then
-    fg_restore_bridge
     fg_stop_daemon
-    exit 1
-fi
-if ! fg_arm_bridge; then
-    fg_fail native_bridge_arm_failed
     exit 1
 fi

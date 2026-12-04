@@ -4,11 +4,10 @@ use crate::jni::{self, RegisterNativesFn, JNI_REGISTER_NATIVES, JNI_VTABLE_LEN};
 use crate::umount;
 use crate::unload;
 use flygisk_abi::ipc::{
-    connect_unix, recv_frame, send_frame, WireReader, WireWriter, BOOT_ABSTRACT_SOCK,
-    EVENT_APP_DONE, EVENT_SERVER_DONE, EVENT_ZYGOTE_HOOKED, OP_CONNECT_COMPANION,
-    OP_GET_MODULE_DIR, OP_GET_PROCESS_PLAN, OP_HELLO_ZYGOTE, OP_REPORT_EVENT, POLICY_DEBUG_LOG,
-    POLICY_RESTORE_JNI, POLICY_RESTORE_PLT, POLICY_SELF_UNLOAD, POLICY_SKIP_INJECTION,
-    POLICY_UMOUNT, STATUS_OK,
+    connect_unix, recv_frame, send_frame, WireReader, WireWriter, EVENT_APP_DONE,
+    EVENT_SERVER_DONE, EVENT_ZYGOTE_HOOKED, OP_CONNECT_COMPANION, OP_GET_MODULE_DIR,
+    OP_GET_PROCESS_PLAN, OP_HELLO_ZYGOTE, OP_REPORT_EVENT, POLICY_DEBUG_LOG, POLICY_RESTORE_JNI,
+    POLICY_RESTORE_PLT, POLICY_SELF_UNLOAD, POLICY_SKIP_INJECTION, POLICY_UMOUNT, STATUS_OK,
 };
 use flygisk_abi::zygisk::{
     ApiTable, ApiTableBase, ApiTableV1, ApiTableV2, ApiTableV4, AppSpecializeArgs, JBoolean,
@@ -22,10 +21,9 @@ use libc::{
     c_char, c_int, c_void, dev_t, dlclose, dlsym, ino_t, pid_t, CLONE_NEWNS, RTLD_DEFAULT,
     RTLD_LOCAL, RTLD_NOW,
 };
-use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 const ANDROID_DLEXT_USE_LIBRARY_FD: u64 = 0x10;
@@ -134,29 +132,71 @@ const INIT_READY: u8 = 2;
 const INIT_ROLLBACK_FAILED: u8 = 3;
 static INIT_STATE: AtomicU8 = AtomicU8::new(INIT_EMPTY);
 
-thread_local! {
-    // Only the initializing Zygote thread and its forked copy own runtime state.
-    // A raw allocation avoids a TLS destructor pointing into a self-unloaded library.
-    static RUNTIME: RefCell<*mut GlobalRuntime> = const { RefCell::new(core::ptr::null_mut()) };
+static RUNTIME: AtomicPtr<GlobalRuntime> = AtomicPtr::new(core::ptr::null_mut());
+static RUNTIME_OWNER: AtomicU64 = AtomicU64::new(0);
+static RUNTIME_BORROWED: AtomicBool = AtomicBool::new(false);
+
+fn runtime_thread_id() -> u64 {
+    unsafe { ((libc::getpid() as u64) << 32) | libc::syscall(libc::SYS_gettid) as u64 }
+}
+
+struct RuntimeBorrow;
+
+impl Drop for RuntimeBorrow {
+    fn drop(&mut self) {
+        RUNTIME_BORROWED.store(false, Ordering::Release);
+    }
+}
+
+fn borrow_runtime() -> Option<RuntimeBorrow> {
+    if RUNTIME_OWNER.load(Ordering::Acquire) != runtime_thread_id() {
+        return None;
+    }
+    RUNTIME_BORROWED
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .ok()
+        .map(|_| RuntimeBorrow)
+}
+
+// Fork callers must release every runtime borrow before entering Bionic.
+fn inherit_runtime_after_fork(parent_thread: u64) {
+    if !RUNTIME_BORROWED.load(Ordering::Acquire) {
+        let _ = RUNTIME_OWNER.compare_exchange(
+            parent_thread,
+            runtime_thread_id(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
 }
 
 // Borrow only for local state access. Release before ART, module, loader or fork calls.
 fn with_runtime<T>(f: impl FnOnce(&mut GlobalRuntime) -> T) -> Option<T> {
-    RUNTIME.with(|slot| {
-        let pointer = slot.try_borrow_mut().ok()?;
-        // The TLS owner alone accesses this allocation, under this non-escaping borrow.
-        unsafe { (*pointer).as_mut().map(f) }
-    })
+    let _borrow = borrow_runtime()?;
+    // Only the recorded owner can borrow this allocation, and the guard rejects reentry.
+    unsafe { RUNTIME.load(Ordering::Relaxed).as_mut().map(f) }
 }
 
-fn replace_runtime(runtime: Option<GlobalRuntime>) {
+fn replace_runtime(runtime: Option<GlobalRuntime>) -> Result<(), c_int> {
+    let owner = runtime_thread_id();
+    match RUNTIME_OWNER.compare_exchange(0, owner, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {}
+        Err(recorded) if recorded == owner => {}
+        Err(_) => return Err(libc::EPERM),
+    }
+    let borrow = borrow_runtime().ok_or(libc::EBUSY)?;
     let pointer = runtime.map_or(core::ptr::null_mut(), |rt| Box::into_raw(Box::new(rt)));
-    let old = RUNTIME.with(|slot| slot.replace(pointer));
+    let old = RUNTIME.swap(pointer, Ordering::Relaxed);
     if !old.is_null() {
         unsafe {
             drop(Box::from_raw(old));
         }
     }
+    drop(borrow);
+    if pointer.is_null() {
+        RUNTIME_OWNER.store(0, Ordering::Release);
+    }
+    Ok(())
 }
 
 fn with_child<T>(f: impl FnOnce(&mut ChildState) -> T) -> Option<T> {
@@ -225,12 +265,7 @@ fn log_msg(msg: &str) {
 }
 
 /// Initializes Flygisk inside `zygote64` or `zygote` before `AndroidRuntime::start`.
-pub unsafe fn init_in_zygote(
-    abi_bits: u32,
-    sock_addr: &[u8],
-    debug_log: bool,
-    send_hello: bool,
-) -> c_int {
+pub unsafe fn init_in_zygote(abi_bits: u32, sock_addr: &[u8], debug_log: bool) -> c_int {
     #[cfg(target_os = "android")]
     {
         extern "C" {
@@ -268,7 +303,7 @@ pub unsafe fn init_in_zygote(
                 unsupported_registration: false,
                 in_fork_specialize: false,
                 child: None,
-            }));
+            }))?;
 
             debug_msg("init_in_zygote starting");
 
@@ -331,8 +366,7 @@ pub unsafe fn init_in_zygote(
         },
         || {
             if hook::restore_all_internal_hooks() {
-                replace_runtime(None);
-                true
+                replace_runtime(None).is_ok()
             } else {
                 log_msg("runtime initialization rollback failed; retry disabled");
                 false
@@ -346,16 +380,15 @@ pub unsafe fn init_in_zygote(
         return -libc::EPERM;
     };
 
-    // Notify flygiskd if not already sent by the NativeBridge constructor.
-    if send_hello {
-        if let Ok(fd) = connect_unix(&sock_addr) {
-            let mut w = WireWriter::new(OP_HELLO_ZYGOTE);
-            w.push_u8(abi_bits);
-            w.push_i32(libc::getpid());
-            let _ = send_frame(fd, &w.into_bytes(), &[]);
-            let _ = recv_frame(fd, 256);
-            libc::close(fd);
+    if let Ok(fd) = connect_unix(&sock_addr) {
+        let mut w = WireWriter::new(OP_HELLO_ZYGOTE);
+        w.push_u8(abi_bits);
+        w.push_i32(libc::getpid());
+        let _ = send_frame(fd, &w.into_bytes(), &[]);
+        if let Ok((_, fds)) = recv_frame(fd, 256) {
+            close_all_fds(&fds);
         }
+        libc::close(fd);
     }
 
     debug_msg("init_in_zygote hooked libandroid_runtime.so");
@@ -705,7 +738,11 @@ unsafe extern "C" fn hook_fork() -> pid_t {
         return libc::fork();
     };
 
+    let parent_thread = runtime_thread_id();
     let pid = orig_fork();
+    if pid == 0 {
+        inherit_runtime_after_fork(parent_thread);
+    }
     if pid == 0 && in_spec && !can_defer {
         on_pre_specialize_in_child();
     }
@@ -724,8 +761,10 @@ unsafe extern "C" fn hook_fork_common(
     let Some(orig) = orig else {
         return -1;
     };
+    let parent_thread = runtime_thread_id();
     let pid = orig(a0, a1, a2, a3, a4, a5);
     if pid == 0 {
+        inherit_runtime_after_fork(parent_thread);
         let deferred = with_runtime(|rt| {
             if rt.in_fork_specialize {
                 if let Some(c) = rt.child.as_mut() {
@@ -836,36 +875,6 @@ unsafe fn load_module_so_from_fd(id: &str, fd: RawFd) -> *mut c_void {
     ext_fn(name.as_ptr(), RTLD_NOW | RTLD_LOCAL, &ext)
 }
 
-unsafe fn connect_with_rediscovery(abi_bits: u8, cached_sock: &mut Vec<u8>) -> Option<RawFd> {
-    if let Ok(fd) = connect_unix(cached_sock) {
-        return Some(fd);
-    }
-    // Daemon may have restarted with a fresh randomized abstract socket; re-query boot socket.
-    let boot_fd = connect_unix(BOOT_ABSTRACT_SOCK).ok()?;
-    let mut w = WireWriter::new(OP_HELLO_ZYGOTE);
-    w.push_u8(abi_bits);
-    w.push_i32(libc::getppid());
-    if send_frame(boot_fd, &w.into_bytes(), &[]).is_err() {
-        libc::close(boot_fd);
-        return None;
-    }
-    let resp = recv_frame(boot_fd, 1024);
-    libc::close(boot_fd);
-    let (payload, fds) = resp.ok()?;
-    close_all_fds(&fds);
-    let mut r = WireReader::new(&payload);
-    if r.read_u8().ok()? != STATUS_OK {
-        return None;
-    }
-    let _debug = r.read_u8().ok()?;
-    let new_sock = r.read_str16().ok()?;
-    if new_sock.is_empty() {
-        return None;
-    }
-    *cached_sock = new_sock.into_bytes();
-    connect_unix(cached_sock).ok()
-}
-
 struct ArgumentSnapshot(Vec<(*mut u8, Vec<u8>)>);
 
 impl ArgumentSnapshot {
@@ -972,16 +981,15 @@ unsafe fn on_pre_specialize_in_child() {
         ))
     })
     .flatten();
-    let Some((abi_bits, uid, is_system_server, nice_name, app_data_dir, mut sock_addr)) = prepared
+    let Some((abi_bits, uid, is_system_server, nice_name, app_data_dir, sock_addr)) = prepared
     else {
         return;
     };
-    let Some(ipc_fd) = connect_with_rediscovery(abi_bits, &mut sock_addr) else {
+    let Ok(ipc_fd) = connect_unix(&sock_addr) else {
         debug_msg("child failed to connect to flygiskd");
         return;
     };
     with_runtime(|rt| {
-        rt.sock_addr = sock_addr;
         if let Some(c) = rt.child.as_mut() {
             c.ipc_fd = ipc_fd;
         }
@@ -1297,7 +1305,10 @@ unsafe fn on_post_specialize_in_child() {
             rt.debug_log
         })
         .unwrap_or(false);
-        replace_runtime(None);
+        if replace_runtime(None).is_err() {
+            log_msg("runtime cleanup failed; self-unload skipped");
+            return;
+        }
         let result = unload::arm_self_unload();
         if debug_log {
             match result {
@@ -2351,6 +2362,10 @@ pub unsafe extern "C" fn rust_fork_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::sync::MutexGuard;
+
+    static TEST_RUNTIME_LOCK: Mutex<()> = Mutex::new(());
 
     fn runtime() -> GlobalRuntime {
         GlobalRuntime {
@@ -2372,16 +2387,19 @@ mod tests {
         }
     }
 
-    struct RuntimeReset;
+    struct RuntimeReset {
+        _lock: MutexGuard<'static, ()>,
+    }
     impl Drop for RuntimeReset {
         fn drop(&mut self) {
-            replace_runtime(None);
+            replace_runtime(None).unwrap();
         }
     }
 
     fn set_runtime(rt: GlobalRuntime) -> RuntimeReset {
-        replace_runtime(Some(rt));
-        RuntimeReset
+        let lock = TEST_RUNTIME_LOCK.lock().unwrap();
+        replace_runtime(Some(rt)).unwrap();
+        RuntimeReset { _lock: lock }
     }
 
     fn saved_method(arity: usize) -> SavedZygoteMethod {
@@ -2400,12 +2418,55 @@ mod tests {
         with_runtime(|rt| {
             rt.debug_log = true;
             assert!(with_runtime(|_| ()).is_none());
+            assert_eq!(replace_runtime(None), Err(libc::EBUSY));
         })
         .unwrap();
         assert_eq!(with_runtime(|rt| rt.debug_log), Some(true));
-        assert!(std::thread::spawn(|| with_runtime(|_| ()).is_none())
-            .join()
-            .unwrap());
+        assert!(std::thread::spawn(|| {
+            assert_eq!(replace_runtime(None), Err(libc::EPERM));
+            with_runtime(|_| ()).is_none()
+        })
+        .join()
+        .unwrap());
+    }
+
+    #[test]
+    fn runtime_borrow_is_released_during_unwinding() {
+        let _reset = set_runtime(runtime());
+        assert!(std::panic::catch_unwind(|| with_runtime(|_| panic!("callback"))).is_err());
+        assert!(with_runtime(|_| ()).is_some());
+    }
+
+    #[test]
+    fn forked_owner_adopts_runtime_without_changing_parent_ownership() {
+        let mut rt = runtime();
+        rt.debug_log = true;
+        let _reset = set_runtime(rt);
+        let parent_thread = runtime_thread_id();
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            let inaccessible_before_adoption = with_runtime(|_| ()).is_none();
+            inherit_runtime_after_fork(parent_thread ^ 1);
+            let rejected_wrong_owner = with_runtime(|_| ()).is_none();
+            inherit_runtime_after_fork(parent_thread);
+            let inherited = with_runtime(|rt| rt.debug_log) == Some(true);
+            unsafe {
+                libc::_exit(
+                    if inaccessible_before_adoption && rejected_wrong_owner && inherited {
+                        0
+                    } else {
+                        1
+                    },
+                );
+            }
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+        assert_eq!(RUNTIME_OWNER.load(Ordering::Acquire), parent_thread);
+        assert_eq!(with_runtime(|rt| rt.debug_log), Some(true));
     }
 
     #[test]

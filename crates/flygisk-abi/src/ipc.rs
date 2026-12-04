@@ -28,7 +28,6 @@ pub const EVENT_SERVER_DONE: u8 = 2;
 pub const EVENT_ZYGOTE_HOOKED: u8 = 3;
 
 pub const MAX_FDS_PER_MSG: usize = 32;
-pub const BOOT_ABSTRACT_SOCK: &[u8] = b"\0flygisk-boot";
 
 pub fn make_sockaddr_un(addr_bytes: &[u8]) -> io::Result<(sockaddr_un, libc::socklen_t)> {
     let mut sun: sockaddr_un = unsafe { core::mem::zeroed() };

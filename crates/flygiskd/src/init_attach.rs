@@ -2,13 +2,17 @@ use crate::control::{self, State};
 use crate::modules;
 use flygisk_abi::config::{FlygiskConfig, CONFIG_PATH, MODULES_ROOT, MODULE_DIR};
 use flygisk_abi::ipc::{peer_cred, recv_frame, send_frame, MAX_FDS_PER_MSG};
+use flygisk_abi::EntryArgs;
 use flygisk_native_common::{
     cloexec, collect_init_rules, elf_identity, open_record, select_modules_for_init, Bootstrap,
     ModuleRecord, NATIVE_INIT_TOKEN_LEN, NATIVE_OP_BOOTSTRAP, NATIVE_OP_CONNECT_COMPANION,
     NATIVE_OP_DONE, ROLE_INIT_HOST,
 };
 use flygisk_native_launcher::{root_file, NativeCompanionClient};
-use flygisk_ptracer::abi_layout::{TRACER_OP_PREPARE, TRACER_OP_RESULT};
+use flygisk_ptracer::abi_layout::{
+    TRACER_OP_ATTACHED, TRACER_OP_PREPARE, TRACER_OP_RESULT, TRACER_OP_ZYGOTE_PREPARE,
+    TRACER_OP_ZYGOTE_STATE,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -18,6 +22,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,21 +38,58 @@ pub struct PendingSession {
     pub created: Instant,
 }
 
+struct PendingZygote {
+    pid: i32,
+    library: File,
+    created: Instant,
+}
+
 pub struct InitBroker {
     pub native_sock_addr: String,
     pub pending: Mutex<BTreeMap<[u8; NATIVE_INIT_TOKEN_LEN], PendingSession>>,
     pub patched_domains: Mutex<BTreeSet<String>>,
     pub tracer: Mutex<Option<Child>>,
+    reconcile: Mutex<()>,
+    pending_zygotes: Mutex<BTreeMap<[u8; NATIVE_INIT_TOKEN_LEN], PendingZygote>>,
+    zygote_attempts: Mutex<BTreeMap<i32, (u8, Instant)>>,
+    process_sock_addr: String,
+    pub zygote64_pid: Arc<AtomicU32>,
+    pub zygote32_pid: Arc<AtomicU32>,
+    expected_zygotes: u8,
 }
 
 impl InitBroker {
-    pub fn new(native_sock_addr: String) -> Self {
+    pub fn new(
+        native_sock_addr: String,
+        process_sock_addr: String,
+        zygote64_pid: Arc<AtomicU32>,
+        zygote32_pid: Arc<AtomicU32>,
+        expected_zygotes: u8,
+    ) -> Self {
         Self {
             native_sock_addr,
             pending: Mutex::new(BTreeMap::new()),
             patched_domains: Mutex::new(BTreeSet::new()),
             tracer: Mutex::new(None),
+            reconcile: Mutex::new(()),
+            pending_zygotes: Mutex::new(BTreeMap::new()),
+            zygote_attempts: Mutex::new(BTreeMap::new()),
+            process_sock_addr,
+            zygote64_pid,
+            zygote32_pid,
+            expected_zygotes,
         }
+    }
+
+    pub fn missing_zygotes(&self) -> u8 {
+        let mut missing = self.expected_zygotes;
+        if self.zygote32_pid.load(Ordering::Acquire) != 0 {
+            missing &= !1;
+        }
+        if self.zygote64_pid.load(Ordering::Acquire) != 0 {
+            missing &= !2;
+        }
+        missing
     }
 
     pub fn is_tracer_alive(&self) -> bool {
@@ -57,9 +99,13 @@ impl InitBroker {
         if let Some(child) = guard.as_mut() {
             match child.try_wait() {
                 Ok(None) => return true,
-                Ok(Some(_)) | Err(_) => {
+                Ok(Some(_)) => {
                     *guard = None;
                 }
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                    *guard = None;
+                }
+                Err(_) => return true,
             }
         }
         false
@@ -87,6 +133,12 @@ impl InitBroker {
     }
 
     pub fn prune_expired(&self) {
+        if let Ok(mut attempts) = self.zygote_attempts.lock() {
+            attempts.retain(|_, (_, created)| created.elapsed() < Duration::from_secs(15));
+        }
+        if let Ok(mut map) = self.pending_zygotes.lock() {
+            map.retain(|_, session| session.created.elapsed() < Duration::from_secs(15));
+        }
         if let Ok(mut map) = self.pending.lock() {
             let cutoff = Duration::from_secs(15);
             map.retain(|_, session| session.created.elapsed() < cutoff);
@@ -94,8 +146,33 @@ impl InitBroker {
     }
 
     pub fn cancel_pid(&self, pid: i32) {
+        if let Ok(mut map) = self.pending_zygotes.lock() {
+            map.retain(|_, session| session.pid != pid);
+        }
         if let Ok(mut map) = self.pending.lock() {
             map.retain(|_, session| session.pid != pid);
+        }
+    }
+
+    fn take_zygote(
+        &self,
+        token: &[u8; NATIVE_INIT_TOKEN_LEN],
+        uid: u32,
+        pid: i32,
+    ) -> io::Result<Option<PendingZygote>> {
+        let mut map = self
+            .pending_zygotes
+            .lock()
+            .map_err(|_| io::Error::other("zygote broker lock poisoned"))?;
+        match map.get(token) {
+            Some(session)
+                if uid == 0
+                    && session.pid == pid
+                    && session.created.elapsed() < Duration::from_secs(15) =>
+            {
+                Ok(map.remove(token))
+            }
+            _ => Ok(None),
         }
     }
 }
@@ -105,35 +182,21 @@ pub fn reconcile_tracer(
     state: &Arc<Mutex<State>>,
     log_path: &Path,
     config: &FlygiskConfig,
-) {
-    let (index, warnings) =
-        match collect_init_rules(Path::new(MODULES_ROOT), &config.disabled_modules) {
-            Ok(res) => res,
-            Err(error) => {
-                let _ = control::append_log(log_path, &format!("init manifest scan failed: {error}"));
-                return;
-            }
-        };
+) -> io::Result<()> {
+    let _guard = broker
+        .reconcile
+        .lock()
+        .map_err(|_| io::Error::other("tracer lock poisoned"))?;
+    let (index, warnings) = collect_init_rules(Path::new(MODULES_ROOT), &config.disabled_modules)?;
     for warning in &warnings {
         let _ = control::append_log(log_path, &format!("init manifest warning: {warning}"));
     }
-    let target_count = index.count();
+    let target_count = if config.init_attach { index.count() } else { 0 };
     if let Ok(mut st) = state.lock() {
         st.init_targets_configured = target_count;
     }
-
-    let want_running = config.init_attach && !index.is_empty();
-    let alive = broker.is_tracer_alive();
-
-    if !want_running {
-        if alive {
-            broker.stop_tracer();
-            let _ = control::append_log(log_path, "init-tracer stopped");
-        }
-        return;
-    }
-
-    if alive {
+    let want_running = broker.missing_zygotes() != 0 || target_count != 0;
+    if broker.is_tracer_alive() {
         if let Ok(guard) = broker.tracer.lock() {
             if let Some(child) = guard.as_ref() {
                 unsafe {
@@ -141,12 +204,12 @@ pub fn reconcile_tracer(
                 }
             }
         }
-        return;
+        return Ok(());
     }
-
-    if let Err(error) = spawn_tracer(broker, state, log_path) {
-        let _ = control::append_log(log_path, &format!("init-tracer start failed: {error}"));
+    if want_running {
+        spawn_tracer(broker, state, log_path)?;
     }
+    Ok(())
 }
 
 fn spawn_tracer(
@@ -171,23 +234,111 @@ fn spawn_tracer(
     unsafe {
         cmd.pre_exec(move || cloexec(inherit_fd, false));
     }
-    let child = cmd.spawn()?;
+    daemon_end.set_read_timeout(Some(Duration::from_secs(5)))?;
+    daemon_end.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let mut child = cmd.spawn()?;
     let child_pid = child.id();
     drop(tracer_end);
-    if let Ok(mut guard) = broker.tracer.lock() {
-        *guard = Some(child);
+    let ready = (|| {
+        let (payload, fds) = recv_frame(daemon_end.as_raw_fd(), 8)?;
+        let had_fds = !fds.is_empty();
+        for fd in fds {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+        if had_fds || payload != [TRACER_OP_ATTACHED] {
+            return Err(io::Error::other(
+                "init-tracer did not confirm PID 1 attachment",
+            ));
+        }
+        send_frame(daemon_end.as_raw_fd(), &[0, broker.missing_zygotes()], &[])?;
+        daemon_end.set_read_timeout(None)
+    })();
+    if let Err(error) = ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
     }
+    *broker
+        .tracer
+        .lock()
+        .map_err(|_| io::Error::other("tracer lock poisoned"))? = Some(child);
     let _ = control::append_log(log_path, &format!("init-tracer started pid={child_pid}"));
 
     let broker_bg = Arc::clone(broker);
     let state_bg = Arc::clone(state);
     let log_bg = log_path.to_path_buf();
-    std::thread::Builder::new()
+    let started = std::thread::Builder::new()
         .name("flygisk-init-ctl".into())
         .spawn(move || {
             serve_tracer_control(daemon_end, broker_bg, state_bg, log_bg);
-        })?;
+        });
+    if let Err(error) = started {
+        broker.stop_tracer();
+        return Err(error);
+    }
     Ok(())
+}
+
+fn prepare_zygote(
+    broker: &InitBroker,
+    abi_bits: u8,
+    pid: i32,
+    requested_exe: &str,
+) -> io::Result<([u8; NATIVE_INIT_TOKEN_LEN], EntryArgs)> {
+    broker.prune_expired();
+    if pid <= 1 {
+        return Err(io::Error::other("invalid zygote pid"));
+    }
+    let exe = fs::canonicalize(format!("/proc/{pid}/exe"))?;
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline"))?;
+    let abi = flygisk_ptracer::zygote_abi(&exe, &cmdline)
+        .ok_or_else(|| io::Error::other("prepare target is not a zygote"))?;
+    if exe != Path::new(requested_exe) || abi.bits() != u32::from(abi_bits) {
+        return Err(io::Error::other("zygote executable or ABI mismatch"));
+    }
+    let library_path = Path::new(MODULE_DIR).join(if abi_bits == 64 {
+        "lib64/libflygisk.so"
+    } else {
+        "lib/libflygisk.so"
+    });
+    let library_path = root_file(&library_path, false)?;
+    let expected = if abi_bits == 64 { (2, 183) } else { (1, 40) };
+    if elf_identity(&library_path, false)? != expected {
+        return Err(io::Error::other("zygote library ABI mismatch"));
+    }
+    modules::label_library(&library_path)?;
+    let library = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&library_path)?;
+    let mut token = [0; NATIVE_INIT_TOKEN_LEN];
+    File::open("/dev/urandom")?.read_exact(&mut token)?;
+    let config = FlygiskConfig::load(Path::new(CONFIG_PATH));
+    let args = EntryArgs::new(
+        abi.bits(),
+        broker.process_sock_addr.as_bytes(),
+        config.debug_log,
+    );
+    broker
+        .zygote_attempts
+        .lock()
+        .map_err(|_| io::Error::other("zygote attempts lock poisoned"))?
+        .insert(pid, (abi_bits, Instant::now()));
+    broker
+        .pending_zygotes
+        .lock()
+        .map_err(|_| io::Error::other("zygote broker lock poisoned"))?
+        .insert(
+            token,
+            PendingZygote {
+                pid,
+                library,
+                created: Instant::now(),
+            },
+        );
+    Ok((token, args))
 }
 
 fn prepare_for_pid(
@@ -218,7 +369,8 @@ fn prepare_for_pid(
     if !config.init_attach {
         return Ok(None);
     }
-    let (selected, warnings) = select_modules_for_init(&modules_root, &exe, &config.disabled_modules)?;
+    let (selected, warnings) =
+        select_modules_for_init(&modules_root, &exe, &config.disabled_modules)?;
     for warning in warnings {
         let _ = control::append_log(log_path, &format!("init select warning: {warning}"));
     }
@@ -440,7 +592,12 @@ fn serve_tracer_control(
         }
         let Some(&op) = payload.first() else { continue };
         match op {
-            TRACER_OP_PREPARE => {
+            TRACER_OP_ZYGOTE_STATE => {
+                if send_frame(stream.as_raw_fd(), &[0, broker.missing_zygotes()], &[]).is_err() {
+                    break;
+                }
+            }
+            TRACER_OP_PREPARE | TRACER_OP_ZYGOTE_PREPARE => {
                 if payload.len() < 8 {
                     let _ = send_frame(stream.as_raw_fd(), &[1], &[]);
                     continue;
@@ -456,14 +613,24 @@ fn serve_tracer_control(
                     let _ = send_frame(stream.as_raw_fd(), &[1], &[]);
                     continue;
                 };
-                match prepare_for_pid(&broker, abi_bits, pid, exe_str, &log_path) {
-                    Ok(Some(token)) => {
+                let prepared = if op == TRACER_OP_ZYGOTE_PREPARE {
+                    prepare_zygote(&broker, abi_bits, pid, exe_str)
+                        .map(|(token, args)| Some((token, Some(args))))
+                } else {
+                    prepare_for_pid(&broker, abi_bits, pid, exe_str, &log_path)
+                        .map(|token| token.map(|token| (token, None)))
+                };
+                match prepared {
+                    Ok(Some((token, args))) => {
                         let addr = broker.native_sock_addr.as_bytes();
-                        let mut reply = Vec::with_capacity(1 + 2 + addr.len() + token.len());
+                        let mut reply = Vec::new();
                         reply.push(0);
                         reply.extend_from_slice(&(addr.len() as u16).to_le_bytes());
                         reply.extend_from_slice(addr);
                         reply.extend_from_slice(&token);
+                        if let Some(args) = args {
+                            reply.extend_from_slice(&args.encode());
+                        }
                         let _ = send_frame(stream.as_raw_fd(), &reply, &[]);
                     }
                     Ok(None) => {
@@ -487,14 +654,39 @@ fn serve_tracer_control(
                         .get(8..8 + msg_len)
                         .and_then(|b| std::str::from_utf8(b).ok())
                         .unwrap_or("");
+                    let zygote = broker
+                        .zygote_attempts
+                        .lock()
+                        .ok()
+                        .and_then(|mut map| map.remove(&pid))
+                        .map(|(bits, _)| bits);
                     if !ok {
                         broker.cancel_pid(pid);
                     }
-                    if let Ok(mut st) = state.lock() {
+                    if let Some(bits) = zygote {
                         if ok {
-                            st.init_attached_count = st.init_attached_count.saturating_add(1);
-                        } else {
-                            st.init_failed_count = st.init_failed_count.saturating_add(1);
+                            let slot = if bits == 64 {
+                                &broker.zygote64_pid
+                            } else {
+                                &broker.zygote32_pid
+                            };
+                            slot.store(pid as u32, Ordering::Release);
+                        }
+                    }
+                    if let Ok(mut st) = state.lock() {
+                        match zygote {
+                            Some(64) => {
+                                st.zygote64_pid = Some(pid as u32);
+                                st.zygote64_injected = ok;
+                            }
+                            Some(32) => {
+                                st.zygote32_pid = Some(pid as u32);
+                                st.zygote32_injected = ok;
+                            }
+                            _ if ok => {
+                                st.init_attached_count = st.init_attached_count.saturating_add(1)
+                            }
+                            _ => st.init_failed_count = st.init_failed_count.saturating_add(1),
                         }
                     }
                     let _ = control::append_log(
@@ -518,10 +710,15 @@ pub fn serve_native_init_session(
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let (_uid, peer_pid) = peer_cred(stream.as_raw_fd())?;
+    let (uid, peer_pid) = peer_cred(stream.as_raw_fd())?;
 
     let mut token = [0u8; NATIVE_INIT_TOKEN_LEN];
     stream.read_exact(&mut token)?;
+
+    let zygote = broker.take_zygote(&token, uid, peer_pid)?;
+    if let Some(session) = zygote {
+        return send_raw_host_fds(stream.as_raw_fd(), std::slice::from_ref(&session.library));
+    }
 
     let session = {
         let mut map = broker
@@ -559,7 +756,11 @@ pub fn serve_native_init_session(
     }
 
     let encoded = session.bootstrap.encode()?;
-    let raw_fds: Vec<i32> = session.module_files.iter().map(AsRawFd::as_raw_fd).collect();
+    let raw_fds: Vec<i32> = session
+        .module_files
+        .iter()
+        .map(AsRawFd::as_raw_fd)
+        .collect();
     let first_batch = raw_fds.len().min(MAX_FDS_PER_MSG);
     send_frame(stream.as_raw_fd(), &encoded, &raw_fds[..first_batch])?;
     let mut offset = first_batch;
@@ -702,5 +903,115 @@ fn send_raw_host_fds(sock_fd: i32, files: &[File]) -> io::Result<()> {
             io::ErrorKind::WriteZero,
             "short sendmsg for host library fds",
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn broker() -> InitBroker {
+        InitBroker::new(
+            String::new(),
+            String::new(),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicU32::new(0)),
+            3,
+        )
+    }
+
+    #[test]
+    fn zygote_bootstrap_requires_a_fresh_single_use_token_and_matching_root_peer() {
+        let broker = broker();
+        let token = [0x42; NATIVE_INIT_TOKEN_LEN];
+        broker.pending_zygotes.lock().unwrap().insert(
+            token,
+            PendingZygote {
+                pid: 123,
+                library: File::open("/dev/null").unwrap(),
+                created: Instant::now(),
+            },
+        );
+        assert!(broker.take_zygote(&token, 1000, 123).unwrap().is_none());
+        assert!(broker.take_zygote(&token, 0, 124).unwrap().is_none());
+        assert!(broker
+            .take_zygote(&[0; NATIVE_INIT_TOKEN_LEN], 0, 123)
+            .unwrap()
+            .is_none());
+        assert!(broker.take_zygote(&token, 0, 123).unwrap().is_some());
+        assert!(broker.take_zygote(&token, 0, 123).unwrap().is_none());
+        broker.pending_zygotes.lock().unwrap().insert(
+            token,
+            PendingZygote {
+                pid: 123,
+                library: File::open("/dev/null").unwrap(),
+                created: Instant::now() - Duration::from_secs(16),
+            },
+        );
+        assert!(broker.take_zygote(&token, 0, 123).unwrap().is_none());
+        broker
+            .zygote_attempts
+            .lock()
+            .unwrap()
+            .insert(123, (64, Instant::now() - Duration::from_secs(16)));
+        broker.prune_expired();
+        assert!(broker.pending_zygotes.lock().unwrap().is_empty());
+        assert!(broker.zygote_attempts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn initialized_zygotes_clear_only_their_own_pending_abi() {
+        let broker = broker();
+        assert_eq!(broker.missing_zygotes(), 3);
+        broker.zygote64_pid.store(123, Ordering::Release);
+        assert_eq!(broker.missing_zygotes(), 1);
+        broker.zygote32_pid.store(124, Ordering::Release);
+        assert_eq!(broker.missing_zygotes(), 0);
+        broker.zygote64_pid.store(0, Ordering::Release);
+        assert_eq!(broker.missing_zygotes(), 2);
+    }
+
+    #[test]
+    fn zygote_bootstrap_transfers_exactly_one_cloexec_library_descriptor() {
+        use std::os::fd::FromRawFd;
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let file = File::open("/dev/null").unwrap();
+        send_raw_host_fds(sender.as_raw_fd(), std::slice::from_ref(&file)).unwrap();
+        let mut byte = [0u8];
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        #[repr(C, align(8))]
+        struct Control([u8; 128]);
+        let mut control = Control([0; 128]);
+        let mut message: libc::msghdr = unsafe { core::mem::zeroed() };
+        message.msg_iov = &mut iov;
+        message.msg_iovlen = 1;
+        message.msg_control = control.0.as_mut_ptr().cast();
+        message.msg_controllen = control.0.len();
+        unsafe {
+            assert_eq!(
+                libc::recvmsg(receiver.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC),
+                1
+            );
+            let header = libc::CMSG_FIRSTHDR(&message);
+            assert!(!header.is_null());
+            assert_eq!((*header).cmsg_level, libc::SOL_SOCKET);
+            assert_eq!((*header).cmsg_type, libc::SCM_RIGHTS);
+            assert_eq!((*header).cmsg_len, libc::CMSG_LEN(4) as usize);
+            let fd = libc::CMSG_DATA(header).cast::<i32>().read_unaligned();
+            let received = File::from_raw_fd(fd);
+            assert_ne!(
+                libc::fcntl(received.as_raw_fd(), libc::F_GETFD) & libc::FD_CLOEXEC,
+                0
+            );
+            assert_eq!(
+                received.metadata().unwrap().ino(),
+                file.metadata().unwrap().ino()
+            );
+            assert!(libc::CMSG_NXTHDR(&message, header).is_null());
+        }
+        assert_eq!(byte, [1]);
     }
 }

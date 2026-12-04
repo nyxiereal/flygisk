@@ -1,4 +1,7 @@
-use crate::abi_layout::{encode_prepare_request, encode_result_report};
+use crate::abi_layout::{
+    encode_prepare_request, encode_result_report, TRACER_OP_ATTACHED, TRACER_OP_ZYGOTE_PREPARE,
+    TRACER_OP_ZYGOTE_STATE,
+};
 use crate::regs::{
     get_regs, ptrace_cont, ptrace_detach, ptrace_geteventmsg, ptrace_interrupt, ptrace_listen,
     ptrace_seize, ptrace_setoptions, PTRACE_EVENT_CLONE, PTRACE_EVENT_EXEC, PTRACE_EVENT_FORK,
@@ -6,9 +9,10 @@ use crate::regs::{
     PTRACE_O_TRACEFORK, PTRACE_O_TRACEVFORK,
 };
 use crate::session::{AttachSession, SavedBreakpoint, StepOutcome};
-use crate::{auxv_entry, Abi};
+use crate::{auxv_entry, zygote_abi, Abi};
 use flygisk_abi::config::FlygiskConfig;
 use flygisk_abi::ipc::{recv_frame, send_frame};
+use flygisk_abi::{EntryArgs, ENTRY_ARGS_SIZE};
 use flygisk_native_common::{
     cloexec, collect_init_rules, elf_identity, InitManifestIndex, NATIVE_INIT_TOKEN_LEN,
 };
@@ -48,6 +52,7 @@ enum TraceeState {
         breakpoint: SavedBreakpoint,
         sock_addr: Vec<u8>,
         token: [u8; NATIVE_INIT_TOKEN_LEN],
+        entry_args: Option<EntryArgs>,
         started: Instant,
     },
     Attaching(Box<AttachSession>),
@@ -80,7 +85,16 @@ impl TraceeState {
     fn entry_location(&self) -> Option<(Abi, u64)> {
         match self {
             Self::WaitEntry { abi, entry, .. } => Some((*abi, *entry)),
-            Self::Attaching(session) => Some((session.abi, session.entry)),
+            Self::Attaching(session) if !session.is_cleaning_page() => {
+                Some((session.abi, session.entry))
+            }
+            _ => None,
+        }
+    }
+
+    fn clean_page_abi(&self) -> Option<Abi> {
+        match self {
+            Self::Attaching(session) if session.is_cleaning_page() => Some(session.abi),
             _ => None,
         }
     }
@@ -113,9 +127,23 @@ fn entry_breakpoint(signal: i32, event: i32, code: i32, entry: u64, pc: u64) -> 
         && pc == (entry & !1)
 }
 
+fn clean_page_stop(signal: i32, event: i32, pc: u64) -> bool {
+    signal == libc::SIGSEGV && event == 0 && pc == 0
+}
+
 fn cleanup_signal(pid: libc::pid_t, signal: i32, event: i32, state: Option<&TraceeState>) -> i32 {
     if event == PTRACE_EVENT_STOP || (signal == libc::SIGTRAP && event != 0) {
         return 0;
+    }
+    if signal == libc::SIGSEGV && event == 0 {
+        if let Some(abi) = state.and_then(TraceeState::clean_page_abi) {
+            if get_regs(pid, abi)
+                .ok()
+                .is_some_and(|regs| clean_page_stop(signal, event, regs.pc()))
+            {
+                return 0;
+            }
+        }
     }
     if signal == libc::SIGTRAP && event == 0 {
         if let Some((abi, entry)) = state.and_then(TraceeState::entry_location) {
@@ -244,8 +272,12 @@ fn request_prepare(
     abi: Abi,
     pid: libc::pid_t,
     exe: &Path,
-) -> io::Result<Option<(Vec<u8>, [u8; NATIVE_INIT_TOKEN_LEN])>> {
-    let payload = encode_prepare_request(abi, pid, exe)?;
+    zygote: bool,
+) -> io::Result<Option<(Vec<u8>, [u8; NATIVE_INIT_TOKEN_LEN], Option<EntryArgs>)>> {
+    let mut payload = encode_prepare_request(abi, pid, exe)?;
+    if zygote {
+        payload[0] = TRACER_OP_ZYGOTE_PREPARE;
+    }
     let send_ok = poll_ready(control_fd, libc::POLLOUT, 250)
         .ok()
         .is_some_and(|ready| ready && send_frame(control_fd, &payload, &[]).is_ok());
@@ -277,18 +309,36 @@ fn request_prepare(
             libc::close(fd);
         }
     }
+    decode_prepare_reply(&reply, abi, zygote)
+}
+
+fn decode_prepare_reply(
+    reply: &[u8],
+    abi: Abi,
+    zygote: bool,
+) -> io::Result<Option<(Vec<u8>, [u8; NATIVE_INIT_TOKEN_LEN], Option<EntryArgs>)>> {
     if reply.first() != Some(&0) || reply.len() < 3 + NATIVE_INIT_TOKEN_LEN {
         return Ok(None);
     }
     let addr_len = u16::from_le_bytes([reply[1], reply[2]]) as usize;
     let tok_start = 3 + addr_len;
-    if reply.len() != tok_start + NATIVE_INIT_TOKEN_LEN {
+    let args_start = tok_start + NATIVE_INIT_TOKEN_LEN;
+    if reply.len() != args_start + if zygote { ENTRY_ARGS_SIZE } else { 0 } {
         return Ok(None);
     }
     let sock_addr = reply[3..tok_start].to_vec();
     let mut token = [0u8; NATIVE_INIT_TOKEN_LEN];
     token.copy_from_slice(&reply[tok_start..tok_start + NATIVE_INIT_TOKEN_LEN]);
-    Ok(Some((sock_addr, token)))
+    let entry_args = if zygote {
+        let args = EntryArgs::decode(&reply[args_start..])?;
+        if args.abi_bits != abi.bits() {
+            return Err(io::Error::other("zygote entry argument ABI mismatch"));
+        }
+        Some(args)
+    } else {
+        None
+    };
+    Ok(Some((sock_addr, token, entry_args)))
 }
 
 fn send_result(control_fd: RawFd, ok: bool, pid: libc::pid_t, message: &str) {
@@ -378,9 +428,14 @@ fn detach_stopped_child(pid: libc::pid_t, sig: i32, event: i32, state: &TraceeSt
             false
         }
         TraceeState::Attaching(session) => {
-            let at_clean_boundary = get_regs(pid, session.abi)
-                .ok()
-                .is_some_and(|r| r.pc() == (session.entry & !1));
+            let at_clean_boundary = get_regs(pid, session.abi).ok().is_some_and(|r| {
+                r.pc()
+                    == if session.is_cleaning_page() {
+                        0
+                    } else {
+                        session.entry & !1
+                    }
+            });
             if at_clean_boundary
                 && !session.has_owned_fds()
                 && session.restore_and_finish(pid).is_ok()
@@ -555,6 +610,30 @@ fn load_index(modules_root: &Path, config_path: &Path) -> InitManifestIndex {
         .unwrap_or_default()
 }
 
+fn request_zygote_state(control_fd: RawFd, op: u8) -> io::Result<u8> {
+    send_frame(control_fd, &[op], &[])?;
+    let (reply, fds) = recv_frame(control_fd, 8)?;
+    let had_fds = !fds.is_empty();
+    for fd in fds {
+        unsafe {
+            libc::close(fd);
+        }
+    }
+    if had_fds || reply.len() != 2 || reply[0] != 0 || reply[1] & !3 != 0 {
+        return Err(io::Error::other(
+            "invalid tracer zygote state acknowledgement",
+        ));
+    }
+    Ok(reply[1])
+}
+
+fn zygote_mask(abi: Abi) -> u8 {
+    match abi {
+        Abi::Arm32 => 1,
+        Abi::Arm64 => 2,
+    }
+}
+
 pub fn run_init_tracer(
     parent_pid: i32,
     control_fd: RawFd,
@@ -587,12 +666,31 @@ pub fn run_init_tracer(
     let mut index = load_index(modules_root, config_path);
     let parent_opts = PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE;
     ptrace_seize(parent_pid, parent_opts)?;
+    let handshake = request_zygote_state(control.as_raw_fd(), TRACER_OP_ATTACHED);
+    let mut missing_zygotes = match handshake {
+        Ok(mask) => mask,
+        Err(error) => {
+            shutdown_all(parent_pid, BTreeMap::new());
+            return Err(error);
+        }
+    };
 
     let mut tracked: BTreeMap<libc::pid_t, TraceeState> = BTreeMap::new();
+    let mut terminal_error = None;
 
     while !STOP.load(Ordering::SeqCst) {
         if RELOAD.swap(false, Ordering::SeqCst) {
             index = load_index(modules_root, config_path);
+            match request_zygote_state(control.as_raw_fd(), TRACER_OP_ZYGOTE_STATE) {
+                Ok(mask) => missing_zygotes = mask,
+                Err(error) => {
+                    terminal_error = Some(error);
+                    break;
+                }
+            }
+        }
+        if missing_zygotes == 0 && index.is_empty() {
+            break;
         }
         if ALARM.swap(false, Ordering::SeqCst) || !tracked.is_empty() {
             let expired: Vec<libc::pid_t> = tracked
@@ -816,6 +914,7 @@ pub fn run_init_tracer(
                 breakpoint,
                 sock_addr,
                 token,
+                entry_args,
                 started,
             }) => {
                 if sig == libc::SIGTRAP && event == 0 {
@@ -831,6 +930,7 @@ pub fn run_init_tracer(
                             breakpoint.clone(),
                             sock_addr,
                             token,
+                            entry_args,
                             started,
                         ) {
                             Ok(session) => {
@@ -873,18 +973,21 @@ pub fn run_init_tracer(
                         breakpoint,
                         sock_addr,
                         token,
+                        entry_args,
                         started,
                     },
                 );
                 let _ = ptrace_cont(pid, sig);
             }
             Some(TraceeState::Attaching(mut session)) => {
-                let trap_at_entry = sig == libc::SIGTRAP
-                    && event == 0
-                    && get_regs(pid, session.abi)
-                        .ok()
-                        .is_some_and(|r| r.pc() == (session.entry & !1));
-                if trap_at_entry {
+                let expected_stop = get_regs(pid, session.abi).ok().is_some_and(|r| {
+                    if session.is_cleaning_page() {
+                        clean_page_stop(sig, event, r.pc())
+                    } else {
+                        sig == libc::SIGTRAP && event == 0 && r.pc() == (session.entry & !1)
+                    }
+                });
+                if expected_stop {
                     match session.on_trap(pid) {
                         StepOutcome::Continue => {
                             tracked.insert(pid, TraceeState::Attaching(session));
@@ -903,7 +1006,12 @@ pub fn run_init_tracer(
                         StepOutcome::Done(result) => {
                             if ptrace_detach(pid, 0).is_ok() {
                                 match result {
-                                    Ok(msg) => send_result(control.as_raw_fd(), true, pid, &msg),
+                                    Ok(msg) => {
+                                        if session.entry_args.is_some() {
+                                            missing_zygotes &= !zygote_mask(session.abi);
+                                        }
+                                        send_result(control.as_raw_fd(), true, pid, &msg);
+                                    }
                                     Err(msg) => send_result(control.as_raw_fd(), false, pid, &msg),
                                 }
                             } else {
@@ -972,7 +1080,10 @@ pub fn run_init_tracer(
         libc::alarm(0);
     }
     shutdown_all(parent_pid, tracked);
-    Ok(())
+    match terminal_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 fn handle_exec(
@@ -993,14 +1104,18 @@ fn handle_exec(
     {
         return Ok(None);
     }
-    if !index.matches_executable(&exe) {
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline"))?;
+    let zygote = zygote_abi(&exe, &cmdline);
+    if zygote.is_none() && !index.matches_executable(&exe) {
         return Ok(None);
     }
     let abi = match detect_abi(&exe) {
         Ok(abi) => abi,
         Err(_) => return Ok(None),
     };
-    let Some((sock_addr, token)) = request_prepare(control_fd, abi, pid, &exe)? else {
+    let Some((sock_addr, token, entry_args)) =
+        request_prepare(control_fd, abi, pid, &exe, zygote.is_some())?
+    else {
         return Ok(None);
     };
     let auxv = fs::read(format!("/proc/{pid}/auxv"))?;
@@ -1013,6 +1128,7 @@ fn handle_exec(
         breakpoint,
         sock_addr,
         token,
+        entry_args,
         started: Instant::now(),
     }))
 }
@@ -1020,6 +1136,66 @@ fn handle_exec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepare_replies_keep_native_and_zygote_bootstraps_distinct() {
+        let address = b"\0abcdef0123456789abcdef0123456789";
+        let token = [0x42; NATIVE_INIT_TOKEN_LEN];
+        let mut native = vec![0];
+        native.extend_from_slice(&(address.len() as u16).to_le_bytes());
+        native.extend_from_slice(address);
+        native.extend_from_slice(&token);
+        let (socket, received, args) = decode_prepare_reply(&native, Abi::Arm64, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(socket, address);
+        assert_eq!(received, token);
+        assert!(args.is_none());
+        assert!(decode_prepare_reply(&native, Abi::Arm64, true)
+            .unwrap()
+            .is_none());
+        for abi in [Abi::Arm32, Abi::Arm64] {
+            let mut reply = native.clone();
+            reply.extend_from_slice(&EntryArgs::new(abi.bits(), address, false).encode());
+            let (_, _, args) = decode_prepare_reply(&reply, abi, true).unwrap().unwrap();
+            assert_eq!(args.unwrap().abi_bits, abi.bits());
+            assert!(decode_prepare_reply(&reply, abi, false).unwrap().is_none());
+            let wrong_abi = if abi == Abi::Arm64 {
+                Abi::Arm32
+            } else {
+                Abi::Arm64
+            };
+            assert!(decode_prepare_reply(&reply, wrong_abi, true).is_err());
+        }
+        native[1..3].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(decode_prepare_reply(&native, Abi::Arm64, false)
+            .unwrap()
+            .is_none());
+        assert!(decode_prepare_reply(&[1], Abi::Arm64, false)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn tracer_state_handshake_reports_missing_zygotes_and_rejects_bad_masks() {
+        use std::os::unix::net::UnixStream;
+        for mask in [0, 1, 2, 3, 4] {
+            let (tracer, daemon) = UnixStream::pair().unwrap();
+            let server = std::thread::spawn(move || {
+                let (request, fds) = recv_frame(daemon.as_raw_fd(), 8).unwrap();
+                assert_eq!(request, [TRACER_OP_ZYGOTE_STATE]);
+                assert!(fds.is_empty());
+                send_frame(daemon.as_raw_fd(), &[0, mask], &[]).unwrap();
+            });
+            let result = request_zygote_state(tracer.as_raw_fd(), TRACER_OP_ZYGOTE_STATE);
+            if mask < 4 {
+                assert_eq!(result.unwrap(), mask);
+            } else {
+                assert!(result.is_err());
+            }
+            server.join().unwrap();
+        }
+    }
 
     #[test]
     fn cleanup_suppresses_owned_breakpoints_but_preserves_user_signals() {
@@ -1055,6 +1231,15 @@ mod tests {
         assert_eq!(cleanup_signal(0, libc::SIGUSR1, 0, None), libc::SIGUSR1);
         assert_eq!(cleanup_signal(0, libc::SIGSTOP, 0, None), libc::SIGSTOP);
         assert_eq!(cleanup_signal(0, libc::SIGTRAP, 0, None), libc::SIGTRAP);
+        assert_eq!(cleanup_signal(0, libc::SIGSEGV, 0, None), libc::SIGSEGV);
+    }
+
+    #[test]
+    fn clean_page_stop_matches_only_the_sentinel_return_fault() {
+        assert!(clean_page_stop(libc::SIGSEGV, 0, 0));
+        assert!(!clean_page_stop(libc::SIGSEGV, 0, 0x1000));
+        assert!(!clean_page_stop(libc::SIGTRAP, 0, 0));
+        assert!(!clean_page_stop(libc::SIGSEGV, PTRACE_EVENT_STOP, 0));
     }
 
     #[test]

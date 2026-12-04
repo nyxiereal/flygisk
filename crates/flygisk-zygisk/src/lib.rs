@@ -5,25 +5,16 @@ mod jni;
 mod umount;
 mod unload;
 
-#[cfg(target_os = "android")]
-use flygisk_abi::ipc::{
-    connect_unix, recv_frame, send_frame, WireReader, WireWriter, BOOT_ABSTRACT_SOCK,
-    OP_HELLO_ZYGOTE, STATUS_OK,
-};
 use flygisk_abi::{EntryArgs, ENTRY_MAGIC};
 use libc::c_int;
 #[cfg(target_os = "android")]
-use libc::{c_void, dladdr, dlopen, Dl_info, RTLD_LOCAL, RTLD_NOLOAD, RTLD_NOW};
-#[cfg(target_os = "android")]
-use std::fs;
-
-#[cfg(target_os = "android")]
-const BOOT_SOCKET_PATH: &[u8] = BOOT_ABSTRACT_SOCK;
+use libc::{c_void, dladdr, dlclose, dlopen, Dl_info, RTLD_LOCAL, RTLD_NOLOAD, RTLD_NOW};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidatedEntry {
     pub abi_bits: u32,
     pub debug_log: bool,
+    pub self_handle: usize,
     socket_address: Vec<u8>,
 }
 
@@ -36,6 +27,9 @@ impl ValidatedEntry {
 /// Validates the address length before using the ABI's fixed-size storage.
 pub fn validate_entry(args: &EntryArgs) -> Result<ValidatedEntry, c_int> {
     let length = args.sock_len as usize;
+    let Ok(self_handle) = usize::try_from(args.self_handle) else {
+        return Err(libc::EINVAL);
+    };
     if args.magic != ENTRY_MAGIC
         || args.abi_bits != usize::BITS
         || args.debug_log > 1
@@ -56,91 +50,34 @@ pub fn validate_entry(args: &EntryArgs) -> Result<ValidatedEntry, c_int> {
     Ok(ValidatedEntry {
         abi_bits: args.abi_bits,
         debug_log: args.debug_log != 0,
+        self_handle,
         socket_address: address.to_vec(),
     })
 }
 
-fn is_zygote_cmdline(cmdline: &[u8]) -> bool {
-    let mut parts = cmdline.split(|&b| b == 0).filter(|p| !p.is_empty());
-    let Some(argv0) = parts.next() else {
-        return false;
-    };
-    if argv0 == b"zygote" || argv0 == b"zygote64" || argv0 == b"zygote32" {
-        return true;
-    }
-    if argv0.ends_with(b"app_process")
-        || argv0.ends_with(b"app_process64")
-        || argv0.ends_with(b"app_process32")
-    {
-        return parts.any(|arg| arg == b"--zygote");
-    }
-    false
-}
-
-/// Runs when Android's `LoadNativeBridge` loads `libflygisk.so` during `AndroidRuntime::startVm`.
-/// Only activates inside `zygote64` or `zygote`; non-zygote processes return immediately without
-/// retaining a reference, so `LoadNativeBridge` unloads the library right away.
+// The direct loader retains its reference until child teardown takes ownership.
 #[cfg(target_os = "android")]
-unsafe extern "C" fn flygisk_native_bridge_ctor() {
-    if libc::getuid() != 0 {
+unsafe fn cache_self_handle(passed_handle: usize) {
+    if passed_handle != 0 {
+        unload::cache_self_unload_handles(passed_handle as *mut c_void);
         return;
     }
-    let Ok(cmdline) = fs::read("/proc/self/cmdline") else {
-        return;
-    };
-    if !is_zygote_cmdline(&cmdline) {
-        return;
+    let mut handle = dlopen(
+        b"libji.so\0".as_ptr().cast(),
+        RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD,
+    );
+    if handle.is_null() {
+        let mut info: Dl_info = core::mem::zeroed();
+        if dladdr(flygisk_entry as *const c_void, &mut info) != 0 && !info.dli_fname.is_null() {
+            handle = dlopen(info.dli_fname, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+        }
     }
-
-    // Contact flygiskd boot socket to receive this boot's randomized IPC socket address.
-    let Ok(fd) = connect_unix(BOOT_SOCKET_PATH) else {
-        return;
-    };
-    let abi_bits = usize::BITS as u8;
-    let mut w = WireWriter::new(OP_HELLO_ZYGOTE);
-    w.push_u8(abi_bits);
-    w.push_i32(libc::getpid());
-    if send_frame(fd, &w.into_bytes(), &[]).is_err() {
-        libc::close(fd);
-        return;
+    unload::cache_self_unload_handles(handle);
+    if !handle.is_null() {
+        // Balance the lookup reference; the direct loader already owns one.
+        dlclose(handle);
     }
-    let resp = recv_frame(fd, 1024);
-    libc::close(fd);
-    let Ok((payload, fds)) = resp else {
-        return;
-    };
-    for rfd in fds {
-        libc::close(rfd);
-    }
-    let mut r = WireReader::new(&payload);
-    if r.read_u8().ok() != Some(STATUS_OK) {
-        return;
-    }
-    let debug_log = r.read_u8().unwrap_or(0) != 0;
-    let Ok(ipc_sock_path) = r.read_str16() else {
-        return;
-    };
-    if ipc_sock_path.is_empty() {
-        return;
-    }
-
-    // Hold +1 dlopen refcount so LoadNativeBridge's dlclose (after seeing no NativeBridgeItf)
-    // drops our refcount from 2 back to 1, keeping libflygisk.so cleanly dlclose-able in apps.
-    let mut info: Dl_info = core::mem::zeroed();
-    if dladdr(flygisk_native_bridge_ctor as *const c_void, &mut info) != 0
-        && !info.dli_fname.is_null()
-    {
-        let handle = dlopen(info.dli_fname, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
-        unload::cache_self_unload_handles(handle);
-    }
-
-    let _ = hooks::init_in_zygote(usize::BITS, ipc_sock_path.as_bytes(), debug_log, false);
 }
-
-#[cfg(target_os = "android")]
-#[used]
-#[link_section = ".init_array"]
-static FLYGISK_CTOR: unsafe extern "C" fn() = flygisk_native_bridge_ctor;
 
 /// Direct entrypoint for explicit loader invocation.
 ///
@@ -155,7 +92,12 @@ pub unsafe extern "C" fn flygisk_entry(args: *const EntryArgs) -> c_int {
         Ok(v) => v,
         Err(error) => return -error,
     };
-    hooks::init_in_zygote(entry.abi_bits, entry.socket_address(), entry.debug_log, true)
+    let result = hooks::init_in_zygote(entry.abi_bits, entry.socket_address(), entry.debug_log);
+    #[cfg(target_os = "android")]
+    if result == 0 {
+        cache_self_handle(entry.self_handle);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -197,19 +139,6 @@ mod tests {
         }
         let args = EntryArgs::new(usize::BITS, b"/tmp/a\0b", false);
         assert_eq!(validate_entry(&args), Err(libc::EINVAL));
-    }
-
-    #[test]
-    fn matches_only_zygote_cmdlines() {
-        assert!(is_zygote_cmdline(b"zygote64\0"));
-        assert!(is_zygote_cmdline(b"zygote\0"));
-        assert!(is_zygote_cmdline(
-            b"/system/bin/app_process64\0-Xzygote\0/system/bin\0--zygote\0--start-system-server\0"
-        ));
-        assert!(!is_zygote_cmdline(
-            b"/system/bin/app_process\0-Djava.class.path=classes.dex\0org.matrix.TEESimulator.App\0"
-        ));
-        assert!(!is_zygote_cmdline(b"com.example.app\0"));
     }
 
     #[test]

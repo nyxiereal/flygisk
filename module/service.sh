@@ -5,7 +5,6 @@ MODDIR="${0%/*}"
 health_misses=0
 while :; do
     if ! "$FLYGISK_BIN" boot check >/dev/null 2>&1; then
-        fg_restore_bridge
         fg_stop_daemon
         exit 1
     fi

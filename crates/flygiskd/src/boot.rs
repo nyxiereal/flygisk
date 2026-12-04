@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 const STARTUP_SECONDS: u64 = 120;
 const MAX_ATTEMPTS: u8 = 3;
-const BRIDGE: &str = "ro.dalvik.vm.native.bridge";
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 fn invalid(message: &str) -> io::Error {
@@ -44,7 +43,6 @@ struct State {
     ready: bool,
     ready_pid: u32,
     deadline: u64,
-    bridge: String,
     reason: String,
     disable_token: String,
 }
@@ -53,16 +51,15 @@ impl State {
     fn new(boot_id: &str) -> Self {
         Self {
             boot_id: boot_id.into(),
-            bridge: "0".into(),
             ..Self::default()
         }
     }
 
     fn text(&self) -> String {
         format!(
-            "version=1\nboot_id={}\npending={}\ncounted={}\nfailures={}\nattempts={}\nready={}\nready_pid={}\ndeadline={}\nbridge={}\nreason={}\ndisable_token={}\n",
+            "version=1\nboot_id={}\npending={}\ncounted={}\nfailures={}\nattempts={}\nready={}\nready_pid={}\ndeadline={}\nreason={}\ndisable_token={}\n",
             self.boot_id, u8::from(self.pending), u8::from(self.counted), self.failures,
-            self.attempts, u8::from(self.ready), self.ready_pid, self.deadline, self.bridge, self.reason, self.disable_token
+            self.attempts, u8::from(self.ready), self.ready_pid, self.deadline, self.reason, self.disable_token
         )
     }
 
@@ -92,7 +89,10 @@ impl State {
                 .parse::<u64>()
                 .map_err(|_| invalid("invalid boot state number"))
         };
-        if fields.len() != 12 || get("version")? != "1" || !valid_boot_id(get("boot_id")?) {
+        if !(fields.len() == 11 || (fields.len() == 12 && fields.contains_key("bridge")))
+            || get("version")? != "1"
+            || !valid_boot_id(get("boot_id")?)
+        {
             return Err(invalid("unsupported or malformed boot state"));
         }
         let failures = number("failures")?;
@@ -115,7 +115,6 @@ impl State {
                 .try_into()
                 .map_err(|_| invalid("invalid ready daemon pid"))?,
             deadline: number("deadline")?,
-            bridge: get("bridge")?.into(),
             reason: get("reason")?.into(),
             disable_token: token.into(),
         })
@@ -391,7 +390,7 @@ impl Guard {
         Ok(())
     }
 
-    fn begin(&mut self, boot_id: &str, now: u64, bridge: &str) -> io::Result<()> {
+    fn begin(&mut self, boot_id: &str, now: u64) -> io::Result<()> {
         if self.malformed {
             self.fail("malformed_boot_state")?;
             return self.allowed(now);
@@ -419,21 +418,9 @@ impl Guard {
             self.state.reason = reason;
             self.state.disable_token = token;
             self.state.deadline = now.saturating_add(STARTUP_SECONDS);
-            self.state.bridge = if bridge == "libflygisk.so" {
-                "0".into()
-            } else if single_line(bridge) {
-                bridge.into()
-            } else {
-                String::new()
-            };
         }
         if self.state.failures >= 2 {
             self.fail("boot_failure_limit")?;
-        }
-        if !single_line(bridge) || !matches!(bridge, "" | "0" | "libflygisk.so") {
-            self.fail("existing_native_bridge")?;
-        } else if fresh && bridge == "libflygisk.so" {
-            self.fail("unowned_native_bridge")?;
         }
         if fs::symlink_metadata(self.module.join("disable")).is_ok() && self.state.reason.is_empty()
         {
@@ -501,9 +488,7 @@ impl Guard {
                 sync_directory(&self.module)?;
             }
         }
-        let bridge = self.state.bridge.clone();
         self.state = State::new(boot_id);
-        self.state.bridge = bridge;
         self.state.reason = "reset_pending_reboot".into();
         self.malformed = false;
         self.save()
@@ -567,15 +552,7 @@ pub fn command(args: &[String]) -> io::Result<String> {
         .ok_or_else(|| invalid("missing boot command"))?;
     if !matches!(
         action.as_str(),
-        "begin"
-            | "attempt"
-            | "ready"
-            | "complete"
-            | "check"
-            | "status"
-            | "reset"
-            | "original-bridge"
-            | "fail"
+        "begin" | "attempt" | "ready" | "complete" | "check" | "status" | "reset" | "fail"
     ) || (action == "fail" && rest.len() != 1)
         || (action != "fail" && !rest.is_empty())
     {
@@ -604,20 +581,9 @@ pub fn command(args: &[String]) -> io::Result<String> {
     };
     let mut guard = Guard::open(data, Path::new(MODULE_DIR), &boot_id)?;
     match action.as_str() {
-        "begin" => guard.begin(&boot_id, now, &property(BRIDGE)?)?,
+        "begin" => guard.begin(&boot_id, now)?,
         "reset" => guard.reset(&boot_id)?,
-        "fail" => {
-            guard.fail(&rest[0])?;
-            if property(BRIDGE)? == "libflygisk.so" {
-                flygisk_ptracer::set_native_bridge_prop(&guard.state.bridge)?;
-            }
-        }
-        "original-bridge" => {
-            if guard.malformed {
-                return Err(invalid("malformed boot state"));
-            }
-            return Ok(guard.state.bridge.clone());
-        }
+        "fail" => guard.fail(&rest[0])?,
         _ => {
             if guard.state.boot_id != boot_id {
                 return Err(invalid("boot guard was not initialized for this boot"));
@@ -677,22 +643,22 @@ mod tests {
         let fixture = Fixture::new();
         {
             let mut guard = fixture.open(1);
-            guard.begin(&id(1), 10, "0").unwrap();
+            guard.begin(&id(1), 10).unwrap();
             guard.attempt(11).unwrap();
-            guard.begin(&id(1), 20, "libflygisk.so").unwrap();
+            guard.begin(&id(1), 20).unwrap();
             assert_eq!(guard.state.failures, 0);
             assert_eq!(guard.state.attempts, 1);
             assert_eq!(guard.state.deadline, 130);
         }
         {
             let mut guard = fixture.open(2);
-            guard.begin(&id(2), 5, "0").unwrap();
-            guard.begin(&id(2), 6, "0").unwrap();
+            guard.begin(&id(2), 5).unwrap();
+            guard.begin(&id(2), 6).unwrap();
             assert_eq!(guard.state.failures, 1);
             assert!(!fixture.module.join("disable").exists());
         }
         let mut guard = fixture.open(3);
-        assert!(guard.begin(&id(3), 5, "0").is_err());
+        assert!(guard.begin(&id(3), 5).is_err());
         assert_eq!(guard.state.failures, 2);
         assert_eq!(guard.state.reason, "boot_failure_limit");
         assert!(fixture.module.join("disable").is_file());
@@ -703,11 +669,11 @@ mod tests {
         let fixture = Fixture::new();
         {
             let mut guard = fixture.open(1);
-            guard.begin(&id(1), 1, "0").unwrap();
+            guard.begin(&id(1), 1).unwrap();
         }
         {
             let mut guard = fixture.open(2);
-            guard.begin(&id(2), 1, "0").unwrap();
+            guard.begin(&id(2), 1).unwrap();
             assert_eq!(guard.state.failures, 1);
             assert!(guard.ready(2, false, 10, true, true).is_err());
             assert!(guard.ready(2, true, 10, false, true).is_err());
@@ -719,7 +685,7 @@ mod tests {
             assert_eq!(guard.state.failures, 0);
         }
         let mut guard = fixture.open(3);
-        guard.begin(&id(3), 1, "0").unwrap();
+        guard.begin(&id(3), 1).unwrap();
         assert_eq!(guard.state.failures, 0);
     }
 
@@ -728,7 +694,7 @@ mod tests {
         let fixture = Fixture::new();
         {
             let mut guard = fixture.open(1);
-            guard.begin(&id(1), 10, "0").unwrap();
+            guard.begin(&id(1), 10).unwrap();
             for _ in 0..MAX_ATTEMPTS {
                 guard.attempt(11).unwrap();
             }
@@ -739,7 +705,7 @@ mod tests {
         drop(guard);
         let fixture = Fixture::new();
         let mut guard = fixture.open(1);
-        guard.begin(&id(1), 10, "0").unwrap();
+        guard.begin(&id(1), 10).unwrap();
         assert!(guard.allowed(130).is_err());
         assert_eq!(guard.state.reason, "startup_deadline_exceeded");
     }
@@ -749,17 +715,17 @@ mod tests {
         let fixture = Fixture::new();
         {
             let mut guard = fixture.open(1);
-            guard.begin(&id(1), 1, "0").unwrap();
+            guard.begin(&id(1), 1).unwrap();
             guard.fail("daemon_lost_reboot_required").unwrap();
             guard.fail("another_failure").unwrap();
             assert_eq!(guard.state.failures, 1);
             assert_eq!(guard.state.reason, "daemon_lost_reboot_required");
             guard.reset(&id(1)).unwrap();
             assert!(!fixture.module.join("disable").exists());
-            assert!(guard.begin(&id(1), 2, "0").is_err());
+            assert!(guard.begin(&id(1), 2).is_err());
         }
         let mut guard = fixture.open(2);
-        guard.begin(&id(2), 1, "0").unwrap();
+        guard.begin(&id(2), 1).unwrap();
         assert_eq!(guard.state.failures, 0);
         guard.fail("startup_failed").unwrap();
         fs::write(fixture.module.join("disable"), "user marker\n").unwrap();
@@ -770,7 +736,7 @@ mod tests {
         );
         drop(guard);
         let mut guard = fixture.open(3);
-        assert!(guard.begin(&id(3), 1, "0").is_err());
+        assert!(guard.begin(&id(3), 1).is_err());
         assert_eq!(guard.state.reason, "module_disabled");
         guard.reset(&id(3)).unwrap();
         assert_eq!(
@@ -780,19 +746,12 @@ mod tests {
     }
 
     #[test]
-    fn existing_native_bridge_is_preserved_and_prevents_startup() {
-        let fixture = Fixture::new();
-        let mut guard = fixture.open(1);
-        assert!(guard.begin(&id(1), 1, "libhoudini.so").is_err());
-        assert_eq!(guard.state.bridge, "libhoudini.so");
-        assert_eq!(guard.state.reason, "existing_native_bridge");
-        assert_eq!(guard.state.attempts, 0);
-        drop(guard);
-        let fixture = Fixture::new();
-        let mut guard = fixture.open(1);
-        assert!(guard.begin(&id(1), 1, "libflygisk.so").is_err());
-        assert_eq!(guard.state.bridge, "0");
-        assert_eq!(guard.state.reason, "unowned_native_bridge");
+    fn legacy_state_can_be_read_without_retaining_bridge_configuration() {
+        let state = State::new(&id(1));
+        let legacy = format!("{}bridge=libhoudini.so\n", state.text());
+        let parsed = State::parse(&legacy).unwrap();
+        assert_eq!(parsed.boot_id, id(1));
+        assert!(!parsed.text().contains("bridge="));
     }
 
     #[test]
@@ -800,7 +759,7 @@ mod tests {
         let fixture = Fixture::new();
         {
             let mut guard = fixture.open(1);
-            guard.begin(&id(1), 1, "0").unwrap();
+            guard.begin(&id(1), 1).unwrap();
         }
         let state = fixture.data.join("boot.state");
         fs::write(&state, "version=99\n").unwrap();
@@ -809,7 +768,7 @@ mod tests {
             .contains("\"reason\":\"malformed_boot_state\""));
         {
             let mut guard = fixture.open(1);
-            assert!(guard.begin(&id(1), 2, "0").is_err());
+            assert!(guard.begin(&id(1), 2).is_err());
             assert!(fixture.module.join("disable").exists());
         }
         let outside = fixture.root.join("outside");
@@ -817,7 +776,7 @@ mod tests {
         fs::remove_file(&state).unwrap();
         symlink(&outside, &state).unwrap();
         let mut guard = fixture.open(1);
-        assert!(guard.begin(&id(1), 2, "0").is_err());
+        assert!(guard.begin(&id(1), 2).is_err());
         assert_eq!(fs::read_to_string(outside).unwrap(), "do not touch");
         assert!(!fs::symlink_metadata(state)
             .unwrap()
@@ -842,7 +801,7 @@ mod tests {
         assert_eq!(fs::read_to_string(sentinel).unwrap(), "unchanged");
         fs::remove_file(fixture.data.join("boot.lock")).unwrap();
         let mut guard = fixture.open(1);
-        guard.begin(&id(1), 1, "0").unwrap();
+        guard.begin(&id(1), 1).unwrap();
         assert_eq!(
             fs::metadata(fixture.data.join("boot.state"))
                 .unwrap()
@@ -864,7 +823,7 @@ mod tests {
         assert_eq!(status_pid("{\"daemon_pid\":null}", "daemon_pid"), 0);
         let fixture = Fixture::new();
         let mut guard = fixture.open(1);
-        guard.begin(&id(1), 1, "0").unwrap();
+        guard.begin(&id(1), 1).unwrap();
         guard.ready(2, true, 42, true, true).unwrap();
         assert!(guard.ready(3, true, 43, true, false).is_err());
         assert_eq!(guard.state.reason, "ready_daemon_lost_reboot_required");

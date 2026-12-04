@@ -60,6 +60,8 @@ def package(root, repository=DEFAULT_REPOSITORY, tag=None, epoch=DEFAULT_EPOCH, 
     payload = {}
     for source in sorted((root / "module").rglob("*")):
         name = source.relative_to(root / "module").as_posix()
+        if name == "system" or name.startswith("system/"):
+            raise ValueError("System overlay entries are not supported")
         if source.is_symlink() or "\\" in name or any(ord(char) < 32 for char in name):
             raise ValueError(f"Unsafe module path: {name!r}")
         if source.is_dir():
@@ -81,8 +83,8 @@ def package(root, repository=DEFAULT_REPOSITORY, tag=None, epoch=DEFAULT_EPOCH, 
             raise ValueError(f"Invalid native dependency notice: {notice}")
         payload["licenses/native-host/" + notice.name] = notice.read_bytes()
     for target, elf_class, machine, entries in (
-        ("aarch64-linux-android", 2, 183, {"flygiskd": "bin/flygiskd", "libflygisk.so": "system/lib64/libflygisk.so", "libflygisk_native.so": "lib64/libflygisk_native.so", "libshadowhook.so": "lib64/libshadowhook.so", "libshadowhook_nothing.so": "lib64/libshadowhook_nothing.so"}),
-        ("armv7-linux-androideabi", 1, 40, {"flygiskd": "bin/flygisk-cp32", "libflygisk.so": "system/lib/libflygisk.so", "libflygisk_native.so": "lib/libflygisk_native.so", "libshadowhook.so": "lib/libshadowhook.so", "libshadowhook_nothing.so": "lib/libshadowhook_nothing.so"}),
+        ("aarch64-linux-android", 2, 183, {"flygiskd": "bin/flygiskd", "libflygisk.so": "lib64/libflygisk.so", "libflygisk_native.so": "lib64/libflygisk_native.so", "libshadowhook.so": "lib64/libshadowhook.so", "libshadowhook_nothing.so": "lib64/libshadowhook_nothing.so"}),
+        ("armv7-linux-androideabi", 1, 40, {"flygiskd": "bin/flygisk-cp32", "libflygisk.so": "lib/libflygisk.so", "libflygisk_native.so": "lib/libflygisk_native.so", "libshadowhook.so": "lib/libshadowhook.so", "libshadowhook_nothing.so": "lib/libshadowhook_nothing.so"}),
     ):
         for binary, name in entries.items():
             source = target_dir / target / "release" / binary

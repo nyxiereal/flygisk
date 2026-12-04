@@ -1,9 +1,11 @@
 #!/system/bin/sh
 MODDIR="${0%/*}"
-DATA_DIR="/data/adb/flygisk"
+. "$MODDIR/common.sh"
 
-mkdir -p "$DATA_DIR"
-chmod 0700 "$DATA_DIR"
+if ! "$FLYGISK_BIN" boot begin >/dev/null 2>&1; then
+    fg_restore_bridge
+    exit 1
+fi
 
 # Keep libraries labeled as system_lib_file for Enforcing SELinux.
 [ -f "$MODDIR/system/lib64/libflygisk.so" ] && chcon u:object_r:system_lib_file:s0 "$MODDIR/system/lib64/libflygisk.so" 2>/dev/null
@@ -14,18 +16,34 @@ if ! MOUNT_OUTPUT=$("$MODDIR/bin/flygiskd" mount 2>&1); then
     printf '%s mount failed: %s\n' "$(date +%s)" "$MOUNT_OUTPUT" >> "$DATA_DIR/flygisk.log"
 fi
 
-# Arm NativeBridge property before zygote starts; flygiskd restores it to 0 once zygotes check in.
-if [ -x /data/adb/ksu/bin/resetprop ]; then
-    /data/adb/ksu/bin/resetprop ro.dalvik.vm.native.bridge libflygisk.so 2>/dev/null || true
-fi
-
-# Start daemon before zygote spawns (daemon acquires flock before rebinding sockets).
-if ! "$MODDIR/bin/flygiskd" ctl status 2>/dev/null | grep -q '"daemon_running":true'; then
-    "$MODDIR/bin/flygiskd" daemon </dev/null >/dev/null 2>&1 &
-    i=0
-    while [ "$i" -lt 40 ]; do
-        [ -S "$DATA_DIR/ctl.sock" ] && break
-        sleep 0.05
-        i=$((i + 1))
+# Retry only initial startup. service.sh never replaces an initialized daemon.
+while ! fg_running; do
+    if ! "$FLYGISK_BIN" boot attempt >/dev/null 2>&1; then
+        fg_fail startup_retry_limit
+        exit 1
+    fi
+    "$FLYGISK_BIN" daemon </dev/null >/dev/null 2>&1 &
+    started_pid=$!
+    startup_count=0
+    while [ "$startup_count" -lt 3 ] && ! fg_running; do
+        kill -0 "$started_pid" 2>/dev/null || break
+        sleep 0.2
+        startup_count=$((startup_count + 1))
     done
+    if ! fg_running; then
+        fg_stop_pid "$started_pid"
+    fi
+done
+
+if "$FLYGISK_BIN" boot ready >/dev/null 2>&1; then
+    exit 0
+fi
+if ! "$FLYGISK_BIN" boot check >/dev/null 2>&1; then
+    fg_restore_bridge
+    fg_stop_daemon
+    exit 1
+fi
+if ! fg_arm_bridge; then
+    fg_fail native_bridge_arm_failed
+    exit 1
 fi

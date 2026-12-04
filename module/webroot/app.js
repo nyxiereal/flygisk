@@ -162,11 +162,15 @@
     const running = Boolean(s.daemon_running);
     badge.textContent = running ? "Active" : "Offline";
     badge.className = "status-tag " + (running ? "ok" : "err");
-    meta.textContent = "Zygisk API v4/v5 · Daemon PID " + (s.daemon_pid || 0);
+    const api = s.capabilities;
+    meta.textContent = "Zygisk API " + (api ? api.zygisk_api_min + " to " + api.zygisk_api_max : "v4/v5") + " · " + (running && s.daemon_pid ? "Daemon PID " + s.daemon_pid : "Daemon stopped");
 
     const z64 = s.zygote64_pid ? "PID " + s.zygote64_pid : "waiting";
     const z32 = s.zygote32_pid ? "PID " + s.zygote32_pid : "waiting";
-    const ksuText = s.ksu_version ? "v" + s.ksu_version : "not detected";
+    const rootNames = { kernelsu: "KernelSU / KowSU", apatch: "APatch", magisk: "Magisk" };
+    const rootName = rootNames[s.root_manager] || (s.ksu_version ? "KernelSU / KowSU" : "Not detected");
+    const ksuText = s.root_version || s.ksu_version ? "v" + (s.root_version || s.ksu_version) : "not detected";
+    document.getElementById("btn-sync-umount").disabled = !s.ksu_version;
     const metaText = s.active_metamodule || "None";
     const mountModes = {
       nomount: "NoMount",
@@ -174,9 +178,14 @@
       coexist: "External metamodule",
       disabled: "Disabled",
       fallback: "Bind mount fallback",
+      magisk: "Magisk",
+      apatch: "APatch",
     };
     const mountMode = mountModes[s.mount_mode] || s.mount_mode || "Not reported";
     const nomount = s.nomount;
+    const guard = s.boot_guard;
+    const bootState = !guard ? "Not reported" : guard.safe_mode ? "Safe mode" : guard.pending ? "Checking boot" : guard.ready ? "Ready" : "Awaiting startup";
+    const bootDetail = !guard ? "Boot protection status is unavailable." : guard.reason || "Failed boots " + guard.failures + " · Startup attempts " + guard.attempts;
     let nomountText = "Not reported";
     let nomountDetail = "The daemon did not report NoMount status.";
     if (nomount) {
@@ -205,19 +214,24 @@
         <span class="sub">${s.zygote32_injected ? "injected" : "not injected"}</span>
       </div>
       <div class="kv">
-        <span class="k">KernelSU / KowSU</span>
+        <span class="k">Root manager</span>
         <span class="v">${escapeHtml(ksuText)}</span>
-        <span class="sub">umount ${s.ksu_umount_enabled ? "enabled" : "unknown"}</span>
+        <span class="sub">${escapeHtml(rootName)}${s.root_error ? " · " + escapeHtml(s.root_error) : ""}</span>
       </div>
       <div class="kv">
         <span class="k">Metamodule</span>
         <span class="v">${escapeHtml(metaText)}</span>
         <span class="sub">Mount engine: ${escapeHtml(mountMode)}</span>
       </div>
-      <div class="kv">
+      <div class="kv full-row">
         <span class="k">NoMount</span>
         <span class="v">${escapeHtml(nomountText)}</span>
         <span class="sub">${escapeHtml(nomountDetail)}</span>
+      </div>
+      <div class="kv full-row">
+        <span class="k">Boot protection</span>
+        <span class="v">${escapeHtml(bootState)}</span>
+        <span class="sub">${escapeHtml(bootDetail)}</span>
       </div>
     `;
 

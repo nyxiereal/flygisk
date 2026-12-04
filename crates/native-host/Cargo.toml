@@ -1,0 +1,16 @@
+[package]
+name = "flygisk-native-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "flygisk_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+libc.workspace = true
+flygisk-native-common = { path = "../native-common" }
+flygisk-abi = { path = "../flygisk-abi" }
+flygisk-plt = { path = "../flygisk-plt" }
+lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["std", "xz"] }

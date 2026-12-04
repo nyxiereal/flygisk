@@ -202,6 +202,7 @@ pub struct MonitorConfig {
     pub entry_args: EntryArgs,
     pub zygote64_pid: Arc<AtomicU32>,
     pub zygote32_pid: Arc<AtomicU32>,
+    pub expect_64bit: bool,
     pub expect_32bit: bool,
 }
 
@@ -213,8 +214,24 @@ pub struct InjectionResult {
 }
 
 pub fn set_native_bridge_prop(value: &str) -> io::Result<()> {
+    let output = Command::new("/system/bin/getprop")
+        .arg(NATIVE_BRIDGE_PROP)
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other("cannot read NativeBridge configuration"));
+    }
+    let current = String::from_utf8_lossy(&output.stdout);
+    if value == "0" && current.trim() != NATIVE_BRIDGE_LIB {
+        return Ok(());
+    }
+    if value == NATIVE_BRIDGE_LIB && !compatible_bridge(current.trim()) {
+        return Err(io::Error::other(
+            "NativeBridge is already used by another runtime",
+        ));
+    }
     for bin in [
         "/data/adb/ksu/bin/resetprop",
+        "/data/adb/ap/bin/resetprop",
         "/data/adb/magisk/resetprop",
         "resetprop",
     ] {
@@ -224,6 +241,13 @@ pub fn set_native_bridge_prop(value: &str) -> io::Result<()> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         }
+    }
+    if Command::new("/data/adb/apd")
+        .args(["resetprop", NATIVE_BRIDGE_PROP, value])
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        return Ok(());
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
@@ -247,8 +271,11 @@ pub fn monitor_init(
     stop: Arc<AtomicBool>,
     on_result: impl Fn(InjectionResult) + Send + 'static,
 ) -> io::Result<()> {
-    let mut armed = set_native_bridge_prop(NATIVE_BRIDGE_LIB).is_ok();
-    let mut first_checkin: Option<Instant> = None;
+    let mut waiting_since = Instant::now();
+    let mut restart_window = Instant::now();
+    let mut restarts = 0u8;
+    set_native_bridge_prop(NATIVE_BRIDGE_LIB)?;
+    let mut armed = true;
     let mut last_z64: u32 = 0;
     let mut last_z32: u32 = 0;
 
@@ -258,9 +285,6 @@ pub fn monitor_init(
 
         if z64 != 0 && z64 != last_z64 {
             last_z64 = z64;
-            if first_checkin.is_none() {
-                first_checkin = Some(Instant::now());
-            }
             on_result(InjectionResult {
                 pid: z64,
                 abi_bits: 64,
@@ -269,9 +293,6 @@ pub fn monitor_init(
         }
         if z32 != 0 && z32 != last_z32 {
             last_z32 = z32;
-            if first_checkin.is_none() {
-                first_checkin = Some(Instant::now());
-            }
             on_result(InjectionResult {
                 pid: z32,
                 abi_bits: 32,
@@ -281,43 +302,110 @@ pub fn monitor_init(
 
         // Detect zygote restart and re-arm native bridge prop.
         if last_z64 != 0 && !pid_alive(last_z64) {
+            if let Err(error) =
+                check_restart_budget(&mut restart_window, &mut restarts, Instant::now())
+            {
+                let _ = set_native_bridge_prop("0");
+                return Err(error);
+            }
+            waiting_since = Instant::now();
             last_z64 = 0;
             config.zygote64_pid.store(0, Ordering::Relaxed);
-            first_checkin = None;
             armed = set_native_bridge_prop(NATIVE_BRIDGE_LIB).is_ok();
         }
         if last_z32 != 0 && !pid_alive(last_z32) {
+            if let Err(error) =
+                check_restart_budget(&mut restart_window, &mut restarts, Instant::now())
+            {
+                let _ = set_native_bridge_prop("0");
+                return Err(error);
+            }
+            waiting_since = Instant::now();
             last_z32 = 0;
             config.zygote32_pid.store(0, Ordering::Relaxed);
-            first_checkin = None;
             armed = set_native_bridge_prop(NATIVE_BRIDGE_LIB).is_ok();
         }
 
         // Once expected zygote(s) have checked in, restore ro.dalvik.vm.native.bridge to "0".
         if armed {
-            let both_ready = last_z64 != 0 && (!config.expect_32bit || last_z32 != 0);
-            let grace_elapsed = first_checkin
-                .map(|t| t.elapsed() >= Duration::from_secs(4))
-                .unwrap_or(false);
-            if both_ready || grace_elapsed {
-                if set_native_bridge_prop("0").is_ok() {
-                    armed = false;
-                }
+            let both_ready =
+                (!config.expect_64bit || last_z64 != 0) && (!config.expect_32bit || last_z32 != 0);
+            if both_ready && set_native_bridge_prop("0").is_ok() {
+                armed = false;
             }
+        }
+
+        if ((config.expect_64bit && last_z64 == 0) || (config.expect_32bit && last_z32 == 0))
+            && waiting_since.elapsed() > Duration::from_secs(90)
+        {
+            let _ = set_native_bridge_prop("0");
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Zygote did not connect within 90 seconds",
+            ));
         }
 
         std::thread::sleep(Duration::from_millis(250));
     }
 
-    // Always leave property restored to stock "0" on daemon shutdown.
+    // Restore only the property value owned by Flygisk.
     let _ = set_native_bridge_prop("0");
     let _ = fs::metadata(&config.library64);
     Ok(())
 }
 
+fn compatible_bridge(value: &str) -> bool {
+    matches!(value, "" | "0" | NATIVE_BRIDGE_LIB)
+}
+
+pub fn expected_zygotes(value: &str) -> Option<(bool, bool)> {
+    match value.trim() {
+        "zygote64" => Some((true, false)),
+        "zygote32" => Some((false, true)),
+        "zygote64_32" | "zygote32_64" => Some((true, true)),
+        _ => None,
+    }
+}
+
+fn check_restart_budget(window: &mut Instant, attempts: &mut u8, now: Instant) -> io::Result<()> {
+    if now.duration_since(*window) >= Duration::from_secs(60) {
+        *window = now;
+        *attempts = 0;
+    }
+    *attempts = attempts.saturating_add(1);
+    if *attempts > 3 {
+        Err(io::Error::other("Zygote restart limit reached"))
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_native_bridge_is_preserved_and_restart_budget_is_bounded() {
+        assert_eq!(expected_zygotes("zygote64"), Some((true, false)));
+        assert_eq!(expected_zygotes("zygote32"), Some((false, true)));
+        assert_eq!(expected_zygotes("zygote64_32\n"), Some((true, true)));
+        assert_eq!(expected_zygotes("unknown"), None);
+        assert!(compatible_bridge("0"));
+        assert!(compatible_bridge(NATIVE_BRIDGE_LIB));
+        assert!(!compatible_bridge("libhoudini.so"));
+        let mut window = Instant::now();
+        let start = window;
+        let mut attempts = 0;
+        for _ in 0..3 {
+            check_restart_budget(&mut window, &mut attempts, start).unwrap();
+        }
+        assert!(
+            check_restart_budget(&mut window, &mut attempts, start + Duration::from_secs(59))
+                .is_err()
+        );
+        check_restart_budget(&mut window, &mut attempts, start + Duration::from_secs(60)).unwrap();
+        assert_eq!(attempts, 1);
+    }
 
     #[test]
     fn only_exact_zygote_argument_and_executable_match() {

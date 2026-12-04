@@ -9,3 +9,4 @@ libc.workspace = true
 flygisk-abi = { path = "../flygisk-abi" }
 flygisk-ksu = { path = "../flygisk-ksu" }
 flygisk-ptracer = { path = "../flygisk-ptracer" }
+flygisk-native-launcher = { path = "../native-launcher" }

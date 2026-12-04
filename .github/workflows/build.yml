@@ -1,0 +1,96 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned Rust
+        run: rustup show active-toolchain
+      - name: Test release packaging and NDK discovery
+        run: python3 -m unittest discover -s tools -v
+      - name: Check shell syntax
+        run: |
+          bash -n build.sh
+          for script in module/*.sh tools/ndk-link-*.sh; do sh -n "$script"; done
+      - name: Run native conformance tests
+        run: cargo test --workspace --locked
+
+  android:
+    needs: host
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned native build tools
+        run: |
+          python3 -m venv "$RUNNER_TEMP/flygisk-native-build-tools"
+          "$RUNNER_TEMP/flygisk-native-build-tools/bin/python" -m pip install cmake==4.0.3 ninja==1.13.0
+          echo "$RUNNER_TEMP/flygisk-native-build-tools/bin" >> "$GITHUB_PATH"
+      - name: Install pinned Rust and Android NDK
+        run: |
+          rustup show active-toolchain
+          ndk_version="$(python3 tools/android-ndk.py --ndk-version)"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk_version"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk_version" >> "$GITHUB_ENV"
+      - name: Compile Android conformance tests for both architectures
+        env:
+          RUSTC_BOOTSTRAP: '1'
+        run: |
+          for target in aarch64-linux-android armv7-linux-androideabi; do
+            cargo test --workspace --locked --target "$target" --no-run \
+              -Z build-std=core,alloc,std,panic_abort
+          done
+      - name: Build and package both architectures
+        env:
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+        run: |
+          if [ -n "$RELEASE_TAG" ]; then
+            ./build.sh --tag "$RELEASE_TAG"
+          else
+            ./build.sh
+          fi
+          cd dist
+          sha256sum --check SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: flygisk-module
+          if-no-files-found: error
+          path: |
+            dist/*.zip
+            dist/*.sha256
+            dist/SHA256SUMS
+            dist/update.json
+            dist/changelog.md
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: android
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: flygisk-module
+          path: dist
+      - name: Verify and upload the tagged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum --check SHA256SUMS
+          gh release create "$RELEASE_TAG" ./*.zip ./*.sha256 ./SHA256SUMS \
+            ./update.json ./changelog.md --verify-tag --title "Flygisk $RELEASE_TAG" \
+            --notes-file changelog.md

@@ -1,0 +1,8 @@
+{
+  "name": "ShadowHook",
+  "commit": "854c775c2c3676e57a0f383597ebf420b5204161",
+  "url": "https://codeload.github.com/bytedance/android-inline-hook/tar.gz/854c775c2c3676e57a0f383597ebf420b5204161",
+  "sha256": "0e94273d629ac5226c8971a5e73c548f4362c3bbc71eabf10b672a130d8b939e",
+  "license": "MIT",
+  "version": "2.0.1"
+}

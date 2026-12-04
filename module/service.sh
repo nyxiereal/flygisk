@@ -1,8 +1,20 @@
 #!/system/bin/sh
 MODDIR="${0%/*}"
-DATA_DIR="/data/adb/flygisk"
+. "$MODDIR/common.sh"
 
-# Ensure daemon stayed alive across late boot (daemon acquires flock before rebinding sockets).
-if ! "$MODDIR/bin/flygiskd" ctl status 2>/dev/null | grep -q '"daemon_running":true'; then
-    "$MODDIR/bin/flygiskd" daemon </dev/null >/dev/null 2>&1 &
-fi
+while :; do
+    if ! "$FLYGISK_BIN" boot check >/dev/null 2>&1; then
+        fg_restore_bridge
+        fg_stop_daemon
+        exit 1
+    fi
+    if ! fg_running; then
+        fg_fail daemon_lost_reboot_required
+        exit 1
+    fi
+    "$FLYGISK_BIN" boot ready >/dev/null 2>&1
+    if [ "$(getprop sys.boot_completed)" = 1 ]; then
+        "$FLYGISK_BIN" boot complete >/dev/null 2>&1
+    fi
+    sleep 3
+done

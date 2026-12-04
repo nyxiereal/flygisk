@@ -1,7 +1,5 @@
 [target.aarch64-linux-android]
-linker = "/home/nyx/Android/Sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
-ar = "/home/nyx/Android/Sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+linker = "tools/ndk-link-aarch64.sh"
 
 [target.armv7-linux-androideabi]
-linker = "/home/nyx/Android/Sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi29-clang"
-ar = "/home/nyx/Android/Sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+linker = "tools/ndk-link-armv7.sh"

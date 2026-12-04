@@ -1,0 +1,10 @@
+Flygisk native host uses ShadowHook 2.0.1 for ARM/Thumb and AArch64 inline hooks.
+Upstream: https://github.com/bytedance/android-inline-hook
+Commit: 854c775c2c3676e57a0f383597ebf420b5204161
+Archive checksum and source URL are recorded in lock.json.
+ShadowHook and its xdl dependency use the MIT license. Included lss and BSD queue
+notices are retained in LICENSE-lss and LICENSE-bsd. All license files accompany
+the packaged native payload. No upstream source files are modified.
+Rust dependencies and registry source checksums are listed in rust-dependencies.json.
+Their license texts are included alongside this notice. lzma-rust2 supplies bounded
+XZ decoding for GNU debugdata. Its encoder and platform assembly features are disabled.

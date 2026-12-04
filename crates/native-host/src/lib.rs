@@ -1,0 +1,468 @@
+//! Native modules for an explicit root launch. No process attachment or runtime callbacks.
+#![cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod companion;
+mod symbols;
+
+use flygisk_native_common::*;
+use libc::{c_char, c_int, c_void};
+use std::{
+    collections::BTreeMap,
+    io,
+    os::fd::{FromRawFd, OwnedFd},
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+};
+
+static RESOLVERS: OnceLock<Mutex<BTreeMap<usize, Arc<symbols::Resolver>>>> = OnceLock::new();
+static MODULES: OnceLock<Mutex<BTreeMap<usize, Arc<Mutex<companion::Client>>>>> = OnceLock::new();
+static INLINE: Mutex<BTreeMap<usize, (usize, Vec<u8>)>> = Mutex::new(BTreeMap::new());
+
+fn report(error: impl std::fmt::Display) {
+    eprintln!("flygisk_native: {error}");
+}
+fn fail(error: impl std::fmt::Display) -> c_int {
+    report(error);
+    1
+}
+fn readable(address: usize, length: usize, flags: c_int) -> bool {
+    address.checked_add(length).is_some_and(|end| {
+        flygisk_plt::maps::self_maps().ok().is_some_and(|maps| {
+            maps.iter()
+                .any(|m| m.start <= address && end <= m.end && m.protection & flags == flags)
+        })
+    })
+}
+
+unsafe extern "C" fn plt_hook(
+    base: *mut c_void,
+    name: *const c_char,
+    replacement: *mut c_void,
+    original: *mut *mut c_void,
+) -> c_int {
+    if !original.is_null() {
+        if !readable(
+            original as usize,
+            core::mem::size_of::<usize>(),
+            libc::PROT_WRITE,
+        ) {
+            return 1;
+        }
+        *original = core::ptr::null_mut();
+    }
+    let result = (|| -> io::Result<()> {
+        let name = symbols::text(name)?;
+        if name.as_bytes().is_empty() || !executable_pointer(replacement as usize) {
+            return Err(invalid("invalid native PLT hook arguments"));
+        }
+        let image = symbols::images()?
+            .into_iter()
+            .find(|image| image.base == base as usize)
+            .ok_or_else(|| invalid("PLT image base is not currently loaded"))?;
+        flygisk_plt::hook::plt_hook_register(
+            image.dev as _,
+            image.ino as _,
+            name.as_ptr(),
+            replacement,
+            original,
+        );
+        if !flygisk_plt::hook::plt_hook_commit() {
+            return Err(invalid("native PLT hook could not patch its symbol"));
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(error) => fail(error),
+    }
+}
+
+#[cfg(target_os = "android")]
+mod engine {
+    use super::*;
+    #[link(name = "shadowhook")]
+    extern "C" {
+        fn shadowhook_init(mode: c_int, debuggable: bool) -> c_int;
+        fn shadowhook_hook_func_addr_2(
+            target: *mut c_void,
+            replacement: *mut c_void,
+            original: *mut *mut c_void,
+            flags: u32,
+            ...
+        ) -> *mut c_void;
+        fn shadowhook_unhook(stub: *mut c_void) -> c_int;
+        fn shadowhook_get_errno() -> c_int;
+    }
+    pub unsafe fn hook(
+        target: *mut c_void,
+        replacement: *mut c_void,
+        original: *mut *mut c_void,
+    ) -> io::Result<usize> {
+        static INITIALIZED: OnceLock<c_int> = OnceLock::new();
+        let status = *INITIALIZED.get_or_init(|| shadowhook_init(1, false));
+        if status != 0 {
+            return Err(invalid(format!(
+                "ShadowHook initialization failed: {status}"
+            )));
+        }
+        let stub = shadowhook_hook_func_addr_2(target, replacement, original, 2);
+        if stub.is_null() {
+            return Err(invalid(format!(
+                "inline hook failed: {}",
+                shadowhook_get_errno()
+            )));
+        }
+        Ok(stub as usize)
+    }
+    pub unsafe fn unhook(stub: usize) -> io::Result<()> {
+        let result = shadowhook_unhook(stub as *mut c_void);
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(invalid(format!("inline unhook failed: {result}")))
+        }
+    }
+}
+#[cfg(not(target_os = "android"))]
+mod engine {
+    use super::*;
+    pub unsafe fn hook(_: *mut c_void, _: *mut c_void, _: *mut *mut c_void) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native inline hooks require Android ARM",
+        ))
+    }
+    pub unsafe fn unhook(_: usize) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native inline hooks require Android ARM",
+        ))
+    }
+}
+
+unsafe extern "C" fn inline_hook(
+    target: *mut c_void,
+    replacement: *mut c_void,
+    original: *mut *mut c_void,
+) -> c_int {
+    if original.is_null()
+        || !readable(
+            original as usize,
+            core::mem::size_of::<usize>(),
+            libc::PROT_WRITE,
+        )
+    {
+        return 1;
+    }
+    *original = core::ptr::null_mut();
+    let address = target as usize;
+    #[cfg(target_arch = "arm")]
+    let address = address & !1;
+    if !executable_pointer(target as usize)
+        || !executable_pointer(replacement as usize)
+        || !readable(address, 32, libc::PROT_READ)
+    {
+        return 1;
+    }
+    let Ok(mut hooks) = INLINE.lock() else {
+        return 1;
+    };
+    if hooks.contains_key(&address) {
+        return fail("native inline target is already hooked");
+    }
+    let previous = core::slice::from_raw_parts(address as *const u8, 32).to_vec();
+    match engine::hook(target, replacement, original) {
+        Ok(stub) => {
+            if (*original).is_null() || !executable_pointer(*original as usize) {
+                let _ = engine::unhook(stub);
+                *original = core::ptr::null_mut();
+                return fail("inline hook did not return an executable trampoline");
+            }
+            if previous == core::slice::from_raw_parts(address as *const u8, 32) {
+                let _ = engine::unhook(stub);
+                *original = core::ptr::null_mut();
+                return fail("inline hook did not change target code");
+            }
+            hooks.insert(address, (stub, previous));
+            0
+        }
+        Err(error) => fail(error),
+    }
+}
+unsafe extern "C" fn inline_unhook(target: *mut c_void) -> c_int {
+    let address = target as usize;
+    #[cfg(target_arch = "arm")]
+    let address = address & !1;
+    let Ok(mut hooks) = INLINE.lock() else {
+        return 1;
+    };
+    let Some((stub, previous)) = hooks.get(&address) else {
+        return fail("native inline target was not hooked");
+    };
+    if !readable(address, previous.len(), libc::PROT_READ) {
+        return fail("native inline target is no longer readable");
+    }
+    if let Err(error) = engine::unhook(*stub) {
+        return fail(error);
+    }
+    if previous.as_slice() != core::slice::from_raw_parts(address as *const u8, previous.len()) {
+        return fail("inline unhook did not restore original code");
+    }
+    hooks.remove(&address);
+    0
+}
+
+unsafe extern "C" fn new_resolver(path: *const c_char, base: *mut c_void) -> *mut c_void {
+    let result = (|| -> io::Result<*mut c_void> {
+        let path = symbols::text(path)?;
+        let path = path
+            .to_str()
+            .map_err(|_| invalid("resolver path is not UTF-8"))?;
+        let resolver = Arc::new(symbols::Resolver::open(Path::new(path), base as usize)?);
+        let key = Arc::as_ptr(&resolver) as usize;
+        RESOLVERS
+            .get_or_init(Default::default)
+            .lock()
+            .map_err(|_| invalid("resolver lock poisoned"))?
+            .insert(key, resolver);
+        Ok(key as *mut c_void)
+    })();
+    match result {
+        Ok(pointer) => pointer,
+        Err(error) => {
+            report(error);
+            core::ptr::null_mut()
+        }
+    }
+}
+unsafe extern "C" fn free_resolver(handle: *mut c_void) {
+    if let Some(registry) = RESOLVERS.get() {
+        if let Ok(mut registry) = registry.lock() {
+            registry.remove(&(handle as usize));
+        }
+    }
+}
+fn resolver(handle: *mut c_void) -> Option<Arc<symbols::Resolver>> {
+    RESOLVERS
+        .get()?
+        .lock()
+        .ok()?
+        .get(&(handle as usize))
+        .cloned()
+        .filter(|r| r.current())
+}
+unsafe extern "C" fn get_base(handle: *mut c_void) -> *mut c_void {
+    resolver(handle)
+        .map(|r| r.image.base as *mut c_void)
+        .unwrap_or(core::ptr::null_mut())
+}
+unsafe extern "C" fn lookup(
+    handle: *mut c_void,
+    name: *const c_char,
+    prefix: bool,
+    size: *mut usize,
+) -> *mut c_void {
+    if !size.is_null() {
+        if !readable(
+            size as usize,
+            core::mem::size_of::<usize>(),
+            libc::PROT_WRITE,
+        ) {
+            return core::ptr::null_mut();
+        }
+        *size = 0;
+    }
+    let Ok(name) = symbols::text(name) else {
+        return core::ptr::null_mut();
+    };
+    let Some(resolver) = resolver(handle) else {
+        return core::ptr::null_mut();
+    };
+    let Some(symbol) = resolver.symbols.iter().find(|s| {
+        if prefix {
+            s.name.as_bytes().starts_with(name.as_bytes())
+        } else {
+            s.name == name
+        }
+    }) else {
+        return core::ptr::null_mut();
+    };
+    if !size.is_null() {
+        *size = symbol.size;
+    }
+    symbol.address as *mut c_void
+}
+unsafe extern "C" fn for_each(
+    handle: *mut c_void,
+    callback: Option<unsafe extern "C" fn(*const c_char, *mut c_void, usize, *mut c_void) -> bool>,
+    data: *mut c_void,
+) {
+    let Some(callback) = callback else { return };
+    let Some(resolver) = resolver(handle) else {
+        return;
+    };
+    if !executable_pointer(callback as usize) {
+        return;
+    }
+    for symbol in &resolver.symbols {
+        if !callback(
+            symbol.name.as_ptr(),
+            symbol.address as *mut c_void,
+            symbol.size,
+            data,
+        ) {
+            break;
+        }
+    }
+}
+unsafe extern "C" fn connect_companion(handle: *mut c_void) -> c_int {
+    let client = MODULES
+        .get()
+        .and_then(|registry| registry.lock().ok()?.get(&(handle as usize)).cloned());
+    let Some(client) = client else {
+        report("invalid native companion module handle");
+        return -1;
+    };
+    let result = client
+        .lock()
+        .map_err(|_| invalid("native companion lock poisoned"))
+        .and_then(|mut client| client.connect());
+    match result {
+        Ok(fd) => fd,
+        Err(error) => {
+            report(error);
+            -1
+        }
+    }
+}
+unsafe extern "C" fn get_runtime() -> *const NativeRuntime {
+    core::ptr::null()
+}
+static API: NativeApi = NativeApi {
+    plt_hook,
+    inline_hook,
+    inline_unhook,
+    new_resolver,
+    free_resolver,
+    get_base,
+    lookup,
+    for_each,
+    connect_companion,
+    get_runtime,
+};
+
+fn initialize(fd: i32) -> io::Result<()> {
+    require_root()?;
+    let bootstrap = read_bootstrap(fd)?;
+    bootstrap.validate(ROLE_HOST)?;
+    cloexec(fd, true)?;
+    for record in &bootstrap.modules {
+        cloexec(record.fd, true)?;
+    }
+    let _bootstrap_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    for record in &bootstrap.modules {
+        let library = unsafe { OwnedFd::from_raw_fd(record.fd) };
+        let handle = unsafe { load_library(record)? };
+        drop(library);
+        let module: NativeModule = unsafe { module_export(handle, b"zn_module\0", record)? };
+        if !(1..=API_VERSION).contains(&module.target_api_version)
+            || module.on_loaded.is_none()
+            || !executable_pointer(module.on_loaded.unwrap() as usize)
+        {
+            return Err(invalid("unsupported native module ABI or callback"));
+        }
+        let client = Arc::new(Mutex::new(companion::Client::new(
+            bootstrap.clone(),
+            record.clone(),
+        )));
+        MODULES
+            .get_or_init(Default::default)
+            .lock()
+            .map_err(|_| invalid("native module registry poisoned"))?
+            .insert(handle as usize, client);
+        unsafe { module.on_loaded.unwrap()(handle, &API) };
+    }
+    eprintln!(
+        "flygisk_native: loaded {} native module(s) before main",
+        bootstrap.modules.len()
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+unsafe extern "C" fn start() {
+    let Some(value) = std::env::var_os(BOOTSTRAP_ENV) else {
+        return;
+    };
+    std::env::remove_var(BOOTSTRAP_ENV);
+    std::env::remove_var("LD_PRELOAD");
+    let result = value
+        .to_str()
+        .and_then(|s| s.parse::<i32>().ok())
+        .ok_or_else(|| invalid("invalid bootstrap descriptor environment"))
+        .and_then(initialize);
+    if let Err(error) = result {
+        report(error);
+        libc::_exit(125);
+    }
+}
+#[cfg(target_os = "android")]
+#[used]
+#[link_section = ".init_array"]
+static START: unsafe extern "C" fn() = start;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+    #[no_mangle]
+    pub extern "C" fn native_api_contract_fixture(value: i32) -> i32 {
+        value + 1
+    }
+    struct Walk {
+        handle: *mut c_void,
+        count: usize,
+    }
+    unsafe extern "C" fn stop_and_free(
+        name: *const c_char,
+        address: *mut c_void,
+        _: usize,
+        data: *mut c_void,
+    ) -> bool {
+        assert!(!name.is_null() && !address.is_null());
+        let state = &mut *data.cast::<Walk>();
+        state.count += 1;
+        free_resolver(state.handle);
+        false
+    }
+    #[test]
+    fn api_lookup_prefix_size_iteration_and_free_contract() {
+        unsafe {
+            std::hint::black_box(native_api_contract_fixture as *const ());
+            let path = CString::new("/proc/self/exe").unwrap();
+            let handle = new_resolver(path.as_ptr(), core::ptr::null_mut());
+            assert!(!handle.is_null());
+            assert!(!get_base(handle).is_null());
+            let name = CString::new("native_api_contract_fixture").unwrap();
+            let prefix = CString::new("native_api_contract_").unwrap();
+            let mut size = 0;
+            let exact = lookup(handle, name.as_ptr(), false, &mut size);
+            assert_eq!(exact, native_api_contract_fixture as *mut c_void);
+            assert!(size > 0);
+            assert_eq!(
+                lookup(handle, prefix.as_ptr(), true, core::ptr::null_mut()),
+                exact
+            );
+            let missing = CString::new("native_api_absent").unwrap();
+            size = 7;
+            assert!(lookup(handle, missing.as_ptr(), false, &mut size).is_null());
+            assert_eq!(size, 0);
+            let mut walk = Walk { handle, count: 0 };
+            for_each(handle, Some(stop_and_free), (&mut walk as *mut Walk).cast());
+            assert_eq!(walk.count, 1);
+            assert!(get_base(handle).is_null());
+            free_resolver(handle);
+            assert!(get_runtime().is_null());
+            assert_eq!(inline_unhook(core::ptr::null_mut()), 1);
+        }
+    }
+}

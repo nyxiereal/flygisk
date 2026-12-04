@@ -199,6 +199,7 @@ h2 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 500; letter-spa
 .kv-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; border-radius: 12px; overflow: hidden; background: var(--md-sys-color-outline-variant); }
 .kv { display: flex; flex-direction: column; gap: 4px; min-height: 104px; padding: 16px; background: var(--md-sys-color-surface-container-low); }
 .kv:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.kv.full-row { grid-column: 1 / -1; }
 .kv-grid > .empty { grid-column: 1 / -1; background: var(--md-sys-color-surface-container-low); }
 .kv .k { color: var(--md-sys-color-on-surface-variant); font-size: 12px; line-height: 16px; font-weight: 500; letter-spacing: 0.5px; }
 .kv .v { font-size: 22px; line-height: 28px; letter-spacing: 0; overflow-wrap: anywhere; }

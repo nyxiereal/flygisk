@@ -1,5 +1,6 @@
 use crate::{json, modules};
 use flygisk_abi::config::{self, AppPolicy, FlygiskConfig};
+use flygisk_ksu::root::RootState;
 use flygisk_ksu::{ksu, mount, nomount, umount, KsuState};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -36,6 +37,7 @@ pub struct State {
     pub paths: Paths,
     pub config: FlygiskConfig,
     pub ksu: KsuState,
+    pub root: RootState,
     pub running: bool,
     pub companion64: bool,
     pub companion32: bool,
@@ -60,10 +62,13 @@ fn load_config(path: &Path) -> io::Result<FlygiskConfig> {
 impl State {
     pub fn load(paths: Paths, running: bool) -> io::Result<Self> {
         let config = load_config(&paths.config)?;
+        let ksu = KsuState::detect();
+        let root = RootState::detect(&ksu);
         Ok(Self {
             paths,
             config,
-            ksu: KsuState::detect(),
+            ksu,
+            root,
             running,
             companion64: false,
             companion32: false,
@@ -102,7 +107,10 @@ impl State {
                 })?;
                 Ok(json::ok())
             }
-            ("apps", []) => self.apps(),
+            ("apps", []) => {
+                self.root.refresh();
+                self.apps()
+            }
             ("app-policy", [package, policy]) => {
                 if !valid_package(package) {
                     return Err(input("invalid package name"));
@@ -145,6 +153,7 @@ impl State {
             ("reload", []) => {
                 self.config = load_config(&self.paths.config)?;
                 self.ksu = KsuState::detect();
+                self.root = RootState::detect(&self.ksu);
                 Ok(json::ok())
             }
             _ => Err(input("unknown command or invalid arguments")),
@@ -171,6 +180,33 @@ impl State {
             Err(error) => return Err(error),
         };
         Ok(json::object(&[
+            ("root_manager", json::string(self.root.kind.as_str())),
+            (
+                "root_version",
+                self.root
+                    .version
+                    .as_deref()
+                    .map_or_else(|| "null".into(), json::string),
+            ),
+            (
+                "root_error",
+                self.root
+                    .error
+                    .as_deref()
+                    .map_or_else(|| "null".into(), json::string),
+            ),
+            ("boot_guard", crate::boot::status(&self.paths.data)?),
+            (
+                "capabilities",
+                json::object(&[
+                    ("zygisk_api_min", "1".into()),
+                    ("zygisk_api_max", "5".into()),
+                    ("native_host_api", "4".into()),
+                    ("native_launcher", "true".into()),
+                    ("native_init_api", "false".into()),
+                    ("hyperos_runtime", "false".into()),
+                ]),
+            ),
             ("daemon_running", self.running.to_string()),
             (
                 "daemon_pid",
@@ -266,9 +302,11 @@ impl State {
             ),
             (
                 "mount_mode",
-                json::string(
-                    nomount.mount_mode(active.as_deref(), self.config.auto_mount_fallback),
-                ),
+                json::string(if active.is_none() && matches!(self.root.kind, flygisk_ksu::root::RootKind::Magisk | flygisk_ksu::root::RootKind::APatch) {
+                    self.root.kind.as_str()
+                } else {
+                    nomount.mount_mode(active.as_deref(), self.config.auto_mount_fallback)
+                }),
             ),
         ]))
     }
@@ -340,7 +378,7 @@ impl State {
                 "apps",
                 json::array(apps.into_iter().map(|(package, uid)| {
                     let (root, umount) = uid
-                        .map(|uid| self.ksu.query_uid_flags(uid))
+                        .map(|uid| self.root.query_uid_flags(&self.ksu, uid, &package))
                         .unwrap_or_default();
                     json::object(&[
                         ("package", json::string(&package)),

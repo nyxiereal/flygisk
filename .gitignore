@@ -1,4 +1,4 @@
 /target/
 /dist/
 /.zvec-grep/
-Cargo.lock
+__pycache__/

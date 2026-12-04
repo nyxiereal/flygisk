@@ -1,8 +1,6 @@
-//! Zygote PLT/JNI hooking, module loading, Zygisk v4/v5 API dispatch, and clean teardown.
+//! Zygote PLT/JNI hooking, module loading, Zygisk v1-v5 API dispatch, and clean teardown.
 
-use crate::jni::{
-    self, RegisterNativesFn, JNI_REGISTER_NATIVES, JNI_VTABLE_LEN,
-};
+use crate::jni::{self, RegisterNativesFn, JNI_REGISTER_NATIVES, JNI_VTABLE_LEN};
 use crate::umount;
 use crate::unload;
 use flygisk_abi::ipc::{
@@ -13,16 +11,21 @@ use flygisk_abi::ipc::{
     POLICY_UMOUNT, STATUS_OK,
 };
 use flygisk_abi::zygisk::{
-    ApiTable, AppSpecializeArgs, JBoolean, JClass, JInt, JIntArray, JLong, JObjectArray, JString,
-    JniEnv, JniNativeMethod, ModuleAbi, ServerSpecializeArgs, ZygiskModuleEntryFn,
-    OPT_DLCLOSE_MODULE_LIBRARY, OPT_FORCE_DENYLIST_UNMOUNT, PROCESS_ON_DENYLIST,
+    ApiTable, ApiTableBase, ApiTableV1, ApiTableV2, ApiTableV4, AppSpecializeArgs, JBoolean,
+    JClass, JInt, JIntArray, JLong, JObjectArray, JString, JniEnv, JniNativeMethod, ModuleAbi,
+    ServerSpecializeArgs, ZygiskModuleEntryFn, OPT_DLCLOSE_MODULE_LIBRARY,
+    OPT_FORCE_DENYLIST_UNMOUNT, PROCESS_ON_DENYLIST, ZYGISK_API_VERSION_1, ZYGISK_API_VERSION_2,
     ZYGISK_API_VERSION_4, ZYGISK_API_VERSION_5,
 };
 use flygisk_plt::hook;
-use libc::{c_char, c_int, c_void, dev_t, dlclose, dlsym, ino_t, pid_t, CLONE_NEWNS, RTLD_DEFAULT, RTLD_LOCAL, RTLD_NOW};
+use libc::{
+    c_char, c_int, c_void, dev_t, dlclose, dlsym, ino_t, pid_t, CLONE_NEWNS, RTLD_DEFAULT,
+    RTLD_LOCAL, RTLD_NOW,
+};
 use std::ffi::{CStr, CString};
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 const ANDROID_DLEXT_USE_LIBRARY_FD: u64 = 0x10;
 const LIBANDROID_RUNTIME_SUFFIX: &str = "/libandroid_runtime.so";
@@ -823,18 +826,11 @@ unsafe fn on_pre_specialize_in_child() {
                 continue;
             }
 
-            let mut api_table = Box::new(ApiTable {
+            let mut api_table = Box::new(ApiTable::empty());
+            api_table.base = ApiTableBase {
                 impl_: core::ptr::null_mut(),
                 register_module: Some(api_register_module),
-                hook_jni_native_methods: Some(api_hook_jni_native_methods),
-                plt_hook_register: Some(api_plt_hook_register),
-                exempt_fd: Some(api_exempt_fd),
-                plt_hook_commit: Some(api_plt_hook_commit),
-                connect_companion: Some(api_connect_companion),
-                set_option: Some(api_set_option),
-                get_module_dir: Some(api_get_module_dir),
-                get_flags: Some(api_get_flags),
-            });
+            };
 
             // Push entry and drop &mut GlobalRuntime BEFORE calling foreign entry_fn!
             let (api_ptr, env) = {
@@ -843,7 +839,7 @@ unsafe fn on_pre_specialize_in_child() {
                     continue;
                 };
                 let mod_slot_idx = child.modules.len();
-                api_table.impl_ = (mod_slot_idx + 1) as *mut c_void;
+                api_table.base.impl_ = (mod_slot_idx + 1) as *mut c_void;
                 let api_ptr: *mut ApiTable = &mut *api_table;
                 let env = child.env;
                 child.modules.push(ModuleEntry {
@@ -892,8 +888,8 @@ unsafe fn on_pre_specialize_in_child() {
                 if let Some(f) = abi.pre_server_specialize {
                     f(abi.impl_, server_args);
                 }
-            } else if let Some(f) = abi.pre_app_specialize {
-                f(abi.impl_, app_args);
+            } else {
+                abi.pre_app(app_args);
             }
         }
     }
@@ -962,8 +958,8 @@ unsafe fn on_post_specialize_in_child() {
                 if let Some(f) = abi.post_server_specialize {
                     f(abi.impl_, server_args);
                 }
-            } else if let Some(f) = abi.post_app_specialize {
-                f(abi.impl_, app_args);
+            } else {
+                abi.post_app(app_args);
             }
         }
     }
@@ -998,7 +994,11 @@ unsafe fn on_post_specialize_in_child() {
     };
 
     let mut remaining_modules = 0usize;
+    if let Ok(mut pending) = LEGACY_PLT_PENDING.lock() {
+        *pending = LegacyPltState::default();
+    }
     for mut m in child.modules {
+        *m.api_table = ApiTable::empty();
         zeroize_string(&mut m._id);
         if m.allow_unload || m.module_abi.is_null() {
             if !m.dl_handle.is_null() {
@@ -1079,7 +1079,7 @@ fn close_all_fds(fds: &[RawFd]) {
 }
 
 // ============================================================================
-// Zygisk v4 / v5 ApiTable callbacks
+// Zygisk v1-v5 ApiTable callbacks
 // ============================================================================
 
 fn mod_index_from_impl(impl_ptr: *mut c_void) -> Option<usize> {
@@ -1092,10 +1092,10 @@ unsafe extern "C" fn api_register_module(table: *mut ApiTable, module: *mut Modu
         return false;
     }
     let ver = (*module).api_version;
-    if ver < ZYGISK_API_VERSION_4 || ver > ZYGISK_API_VERSION_5 {
+    if !(ZYGISK_API_VERSION_1..=ZYGISK_API_VERSION_5).contains(&ver) {
         return false;
     }
-    let Some(idx) = mod_index_from_impl((*table).impl_) else {
+    let Some(idx) = mod_index_from_impl((*table).base.impl_) else {
         return false;
     };
     let Some(child) = rt_mut().and_then(|r| r.child.as_mut()) else {
@@ -1104,8 +1104,44 @@ unsafe extern "C" fn api_register_module(table: *mut ApiTable, module: *mut Modu
     let Some(entry) = child.modules.get_mut(idx) else {
         return false;
     };
+    if !entry.module_abi.is_null() || !core::ptr::eq(&*entry.api_table, table) {
+        return false;
+    }
+    configure_api_table(&mut *table, ver);
     entry.module_abi = module;
     true
+}
+
+unsafe fn configure_api_table(table: &mut ApiTable, version: libc::c_long) {
+    let base = table.base;
+    *table = ApiTable::empty();
+    if version >= ZYGISK_API_VERSION_4 {
+        table.v4 = ApiTableV4 {
+            base,
+            hook_jni_native_methods: Some(api_hook_jni_native_methods),
+            plt_hook_register: Some(api_plt_hook_register),
+            exempt_fd: Some(api_exempt_fd),
+            plt_hook_commit: Some(api_plt_hook_commit),
+            connect_companion: Some(api_connect_companion),
+            set_option: Some(api_set_option),
+            get_module_dir: Some(api_get_module_dir),
+            get_flags: Some(api_get_flags),
+        };
+    } else {
+        table.v2 = ApiTableV2 {
+            v1: ApiTableV1 {
+                base,
+                hook_jni_native_methods: Some(api_hook_jni_native_methods),
+                plt_hook_register: Some(api_legacy_plt_hook_register),
+                plt_hook_exclude: Some(api_legacy_plt_hook_exclude),
+                plt_hook_commit: Some(api_legacy_plt_hook_commit),
+                connect_companion: Some(api_connect_companion),
+                set_option: Some(api_set_option),
+            },
+            get_module_dir: (version >= ZYGISK_API_VERSION_2).then_some(api_get_module_dir),
+            get_flags: (version >= ZYGISK_API_VERSION_2).then_some(api_get_flags),
+        };
+    }
 }
 
 unsafe extern "C" fn api_hook_jni_native_methods(
@@ -1125,6 +1161,155 @@ unsafe extern "C" fn api_plt_hook_register(
     old_func: *mut *mut c_void,
 ) {
     hook::plt_hook_register(dev, ino, symbol, new_func, old_func);
+}
+
+struct LegacyRegex(Box<libc::regex_t>);
+
+// POSIX compiled regexes own their allocations and travel with the pending queue.
+unsafe impl Send for LegacyRegex {}
+
+impl LegacyRegex {
+    unsafe fn compile(pattern: *const c_char) -> Option<Self> {
+        if pattern.is_null() {
+            return None;
+        }
+        let mut compiled = Box::new(core::mem::zeroed());
+        if libc::regcomp(&mut *compiled, pattern, libc::REG_NOSUB) != 0 {
+            return None;
+        }
+        Some(Self(compiled))
+    }
+
+    fn matches(&self, path: &CStr) -> bool {
+        unsafe { libc::regexec(&*self.0, path.as_ptr(), 0, core::ptr::null_mut(), 0) == 0 }
+    }
+}
+
+impl Drop for LegacyRegex {
+    fn drop(&mut self) {
+        unsafe { libc::regfree(&mut *self.0) }
+    }
+}
+
+struct LegacyPltHook {
+    regex: LegacyRegex,
+    symbol: CString,
+    replacement: usize,
+    backup: usize,
+}
+
+#[derive(Default)]
+struct LegacyPltState {
+    hooks: Vec<LegacyPltHook>,
+    exclusions: Vec<(LegacyRegex, Option<CString>)>,
+}
+
+static LEGACY_PLT_PENDING: Mutex<LegacyPltState> = Mutex::new(LegacyPltState {
+    hooks: Vec::new(),
+    exclusions: Vec::new(),
+});
+
+impl LegacyPltState {
+    fn matching_files(&self, maps: &[flygisk_plt::maps::Mapping]) -> Vec<(usize, dev_t, ino_t)> {
+        let mut matches = Vec::new();
+        for map in maps {
+            if map.file_offset != 0
+                || !map.private
+                || map.protection & libc::PROT_READ == 0
+                || map.inode == 0
+            {
+                continue;
+            }
+            let Some(path) = map.path.as_deref().and_then(|p| CString::new(p).ok()) else {
+                continue;
+            };
+            for (index, request) in self.hooks.iter().enumerate() {
+                if !request.regex.matches(&path)
+                    || self.exclusions.iter().any(|(regex, symbol)| {
+                        regex.matches(&path)
+                            && symbol
+                                .as_ref()
+                                .is_none_or(|s| s.as_bytes().is_empty() || *s == request.symbol)
+                    })
+                {
+                    continue;
+                }
+                let target = (
+                    index,
+                    libc::makedev(map.device_major, map.device_minor),
+                    map.inode as ino_t,
+                );
+                if !matches.contains(&target) {
+                    matches.push(target);
+                }
+            }
+        }
+        matches
+    }
+}
+
+unsafe extern "C" fn api_legacy_plt_hook_register(
+    regex: *const c_char,
+    symbol: *const c_char,
+    replacement: *mut c_void,
+    backup: *mut *mut c_void,
+) {
+    if symbol.is_null()
+        || replacement.is_null()
+        || rt_mut().and_then(|r| r.child.as_ref()).is_none()
+    {
+        return;
+    }
+    let Some(regex) = LegacyRegex::compile(regex) else {
+        return;
+    };
+    if let Ok(mut pending) = LEGACY_PLT_PENDING.lock() {
+        pending.hooks.push(LegacyPltHook {
+            regex,
+            symbol: CStr::from_ptr(symbol).to_owned(),
+            replacement: replacement as usize,
+            backup: backup as usize,
+        });
+    }
+}
+
+unsafe extern "C" fn api_legacy_plt_hook_exclude(regex: *const c_char, symbol: *const c_char) {
+    if rt_mut().and_then(|r| r.child.as_ref()).is_none() {
+        return;
+    }
+    let Some(regex) = LegacyRegex::compile(regex) else {
+        return;
+    };
+    if let Ok(mut pending) = LEGACY_PLT_PENDING.lock() {
+        pending.exclusions.push((
+            regex,
+            (!symbol.is_null()).then(|| CStr::from_ptr(symbol).to_owned()),
+        ));
+    }
+}
+
+unsafe extern "C" fn api_legacy_plt_hook_commit() -> bool {
+    if rt_mut().and_then(|r| r.child.as_ref()).is_none() {
+        return false;
+    }
+    let pending = match LEGACY_PLT_PENDING.lock() {
+        Ok(mut pending) => core::mem::take(&mut *pending),
+        Err(_) => return false,
+    };
+    let Ok(maps) = flygisk_plt::maps::self_maps() else {
+        return false;
+    };
+    for (index, dev, ino) in pending.matching_files(&maps) {
+        let request = &pending.hooks[index];
+        hook::plt_hook_register(
+            dev,
+            ino,
+            request.symbol.as_ptr(),
+            request.replacement as *mut c_void,
+            request.backup as *mut *mut c_void,
+        );
+    }
+    hook::plt_hook_commit()
 }
 
 unsafe extern "C" fn api_exempt_fd(fd: c_int) -> bool {
@@ -1885,5 +2070,121 @@ mod tests {
         // Capacity is retained after clear(), so inspecting the backing allocation verifies zeroing.
         let backing = unsafe { core::slice::from_raw_parts(ptr, len) };
         assert!(backing.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn api_tables_select_legacy_slots_and_versioned_callbacks() {
+        for version in 1..=5 {
+            let mut table = ApiTable::empty();
+            table.base = ApiTableBase {
+                impl_: 7usize as *mut c_void,
+                register_module: Some(api_register_module),
+            };
+            unsafe {
+                configure_api_table(&mut table, version);
+                assert_eq!(table.base.impl_, 7usize as *mut c_void);
+                assert!(table.base.register_module.is_some());
+                if version < 4 {
+                    assert_eq!(
+                        table.v1.plt_hook_register.unwrap() as usize,
+                        api_legacy_plt_hook_register as *const () as usize
+                    );
+                    assert_eq!(
+                        table.v1.plt_hook_exclude.unwrap() as usize,
+                        api_legacy_plt_hook_exclude as *const () as usize
+                    );
+                    assert_eq!(
+                        table.v1.plt_hook_commit.unwrap() as usize,
+                        api_legacy_plt_hook_commit as *const () as usize
+                    );
+                    assert_eq!(table.v2.get_module_dir.is_some(), version >= 2);
+                    assert_eq!(table.v2.get_flags.is_some(), version >= 2);
+                    assert_eq!(
+                        (table.v1.connect_companion.unwrap())(core::ptr::null_mut()),
+                        -1
+                    );
+                } else {
+                    assert_eq!(
+                        table.v4.plt_hook_register.unwrap() as usize,
+                        api_plt_hook_register as *const () as usize
+                    );
+                    assert_eq!(
+                        table.v4.exempt_fd.unwrap() as usize,
+                        api_exempt_fd as *const () as usize
+                    );
+                    assert!(!(table.v4.exempt_fd.unwrap())(-1));
+                    assert!(table.v4.get_module_dir.is_some());
+                    assert!(table.v4.get_flags.is_some());
+                }
+                table = ApiTable::empty();
+                let bytes = core::slice::from_raw_parts(
+                    (&table as *const ApiTable).cast::<u8>(),
+                    core::mem::size_of::<ApiTable>(),
+                );
+                assert!(bytes.iter().all(|b| *b == 0));
+            }
+        }
+    }
+
+    #[test]
+    fn registration_rejects_null_and_unsupported_versions_without_touching_table() {
+        let mut table = ApiTable::empty();
+        let mut module: ModuleAbi = unsafe { core::mem::zeroed() };
+        unsafe {
+            assert!(!api_register_module(core::ptr::null_mut(), &mut module));
+            assert!(!api_register_module(&mut table, core::ptr::null_mut()));
+            for version in [-1, 0, 6, libc::c_long::MAX] {
+                module.api_version = version;
+                assert!(!api_register_module(&mut table, &mut module));
+                assert!(table.base.impl_.is_null());
+            }
+        }
+    }
+
+    fn regex(pattern: &str) -> LegacyRegex {
+        unsafe { LegacyRegex::compile(CString::new(pattern).unwrap().as_ptr()).unwrap() }
+    }
+
+    #[test]
+    fn legacy_regex_matches_file_identity_and_applies_symbol_and_whole_file_exclusions() {
+        use flygisk_plt::maps::parse_maps;
+        let maps = parse_maps(
+            "1000-2000 r--p 00000000 08:02 11 /system/lib64/libone.so\n\
+             2000-3000 r-xp 00001000 08:02 11 /system/lib64/libone.so\n\
+             3000-4000 r--p 00000000 08:02 12 /system/lib64/libtwo.so\n\
+             4000-5000 r--s 00000000 08:02 13 /system/lib64/libshared.so\n\
+             5000-6000 ---p 00000000 08:02 14 /system/lib64/libunreadable.so\n\
+             6000-7000 r--p 00000000 08:02 11 /system/lib64/libone.so",
+        )
+        .unwrap();
+        let mut state = LegacyPltState::default();
+        for symbol in ["open", "close"] {
+            state.hooks.push(LegacyPltHook {
+                regex: regex("/lib[^/]*\\.so$"),
+                symbol: CString::new(symbol).unwrap(),
+                replacement: 1,
+                backup: 0,
+            });
+        }
+        let dev = libc::makedev(8, 2);
+        assert_eq!(
+            state.matching_files(&maps),
+            [(0, dev, 11), (1, dev, 11), (0, dev, 12), (1, dev, 12)]
+        );
+        state
+            .exclusions
+            .push((regex("libone"), Some(CString::new("open").unwrap())));
+        assert_eq!(
+            state.matching_files(&maps),
+            [(1, dev, 11), (0, dev, 12), (1, dev, 12)]
+        );
+        state.exclusions.push((regex("libtwo"), None));
+        assert_eq!(state.matching_files(&maps), [(1, dev, 11)]);
+        state
+            .exclusions
+            .push((regex("libone"), Some(CString::default())));
+        assert!(state.matching_files(&maps).is_empty());
+        assert!(unsafe { LegacyRegex::compile(CString::new("[").unwrap().as_ptr()) }.is_none());
+        assert!(unsafe { LegacyRegex::compile(core::ptr::null()) }.is_none());
     }
 }

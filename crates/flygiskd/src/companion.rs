@@ -4,11 +4,12 @@ use flygisk_abi::zygisk::ZygiskCompanionEntryFn;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 #[link(name = "dl")]
 unsafe extern "C" {}
@@ -17,6 +18,33 @@ pub struct CompanionSlot {
     executable: Option<PathBuf>,
     abi: u32,
     process: Option<Companion>,
+    restarts: RestartBudget,
+}
+
+struct RestartBudget {
+    started: Instant,
+    attempts: u8,
+}
+impl RestartBudget {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            attempts: 0,
+        }
+    }
+    fn take(&mut self, now: Instant) -> io::Result<()> {
+        if now.duration_since(self.started) >= Duration::from_secs(60) {
+            self.started = now;
+            self.attempts = 0;
+        }
+        if self.attempts >= 3 {
+            return Err(io::Error::other(
+                "companion restart limit reached; retry after 60 seconds",
+            ));
+        }
+        self.attempts += 1;
+        Ok(())
+    }
 }
 
 impl CompanionSlot {
@@ -28,6 +56,7 @@ impl CompanionSlot {
             executable,
             abi,
             process,
+            restarts: RestartBudget::new(),
         }
     }
 
@@ -52,6 +81,7 @@ impl CompanionSlot {
             None => true,
         };
         if need_spawn {
+            self.restarts.take(Instant::now())?;
             let exe = self
                 .executable
                 .as_deref()
@@ -67,16 +97,13 @@ impl CompanionSlot {
         match first_try {
             Ok(stream) => Ok((stream, respawned)),
             Err(_) if !respawned => {
+                self.restarts.take(Instant::now())?;
                 let exe = self
                     .executable
                     .as_deref()
                     .ok_or_else(|| io::Error::other("companion ABI unavailable"))?;
                 self.process = Some(Companion::spawn(exe, self.abi)?);
-                let stream = self
-                    .process
-                    .as_mut()
-                    .unwrap()
-                    .connect(module, self.abi)?;
+                let stream = self.process.as_mut().unwrap().connect(module, self.abi)?;
                 Ok((stream, true))
             }
             Err(err) => Err(err),
@@ -243,11 +270,8 @@ pub fn run(abi: u32) -> io::Result<()> {
         let client = fds.pop().unwrap();
         std::thread::Builder::new()
             .name("zygisk-companion".into())
-            .spawn(move || {
-                unsafe {
-                    entry(client.as_raw_fd());
-                }
-                drop(client);
+            .spawn(move || unsafe {
+                entry(client.into_raw_fd());
             })?;
     }
 }
@@ -261,5 +285,17 @@ mod tests {
         let mut slot = CompanionSlot::new(None, 64);
         assert!(!slot.is_alive().unwrap());
         assert!(slot.connect_or_respawn("nonexistent").is_err());
+    }
+
+    #[test]
+    fn repeated_companion_crashes_are_bounded_and_the_budget_recovers() {
+        let mut budget = RestartBudget::new();
+        let start = budget.started;
+        for _ in 0..3 {
+            budget.take(start).unwrap();
+        }
+        assert!(budget.take(start + Duration::from_secs(59)).is_err());
+        budget.take(start + Duration::from_secs(60)).unwrap();
+        assert_eq!(budget.attempts, 1);
     }
 }

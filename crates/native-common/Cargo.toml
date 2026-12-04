@@ -1,0 +1,9 @@
+[package]
+name = "flygisk-native-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+flygisk-plt = { path = "../flygisk-plt" }

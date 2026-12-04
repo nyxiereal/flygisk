@@ -1,3 +1,4 @@
+mod boot;
 mod companion;
 mod control;
 mod daemon;
@@ -20,7 +21,7 @@ fn run() -> io::Result<Option<String>> {
         args.insert(0, "ctl".into());
     }
     if matches!(executable.as_str(), "flygisk-cp" | "flygisk-cp32")
-        && args.first().is_none_or(|a| a != "companion")
+        && args.first().is_none_or(|a| !matches!(a.as_str(), "companion" | "native-companion" | "native-run"))
     {
         args.insert(0, "companion".into());
     }
@@ -30,7 +31,10 @@ fn run() -> io::Result<Option<String>> {
             let abi = args[2].parse().map_err(|_| io::Error::other("invalid ABI"))?;
             companion::run(abi)?; Ok(None)
         }
+        Some("native-run") => { flygisk_native_launcher::native_run(&args[1..])?; Ok(None) }
+        Some("native-companion") => { flygisk_native_launcher::native_companion(&args[1..])?; Ok(None) }
         Some("ctl") => daemon::ctl(&args[1..]).map(Some),
+        Some("boot") => boot::command(&args[1..]).map(Some),
         Some("mount") => {
             if args[1..].iter().any(|a| a != "--force" && a != "--dry-run") { return Err(io::Error::other("mount accepts --force and --dry-run")); }
             let force = args.iter().any(|a| a == "--force");
@@ -70,6 +74,16 @@ fn run() -> io::Result<Option<String>> {
             if !force && (metamodule.as_deref().is_some_and(|id| id != "flygisk") || !config.auto_mount_fallback) {
                 return Ok(Some(json::object(&[("mounted", "false".into()), ("reason", json::string("another metamodule is active or automatic mounting is disabled"))])));
             }
+            if !force {
+                let root = flygisk_ksu::root::RootState::detect(&KsuState::detect());
+                if matches!(root.kind, flygisk_ksu::root::RootKind::APatch | flygisk_ksu::root::RootKind::Magisk) {
+                    return Ok(Some(json::object(&[
+                        ("mounted", "false".into()), ("delegated", "true".into()),
+                        ("backend", json::string(root.kind.as_str())),
+                        ("reason", json::string("the root manager owns module mounting")),
+                    ])));
+                }
+            }
             let plan = mount::plan(Path::new(MODULES_ROOT))?;
             if args.iter().any(|a| a == "--dry-run") {
                 return Ok(Some(json::object(&[("dry_run", "true".into()), ("modules", json::array(plan.modules.iter().map(|s| json::string(s)))),
@@ -81,7 +95,7 @@ fn run() -> io::Result<Option<String>> {
                 ("targets", json::array(report.mounted.iter().map(|p| json::string(&p.to_string_lossy()))))])))
         }
         Some("--version" | "version") => Ok(Some(json::object(&[("version", json::string(env!("CARGO_PKG_VERSION")))]))),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "usage: flygiskd daemon | companion --abi 64|32 | mount [--force] [--dry-run] | ctl <command> [args]")),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "usage: flygiskd native-run /absolute/executable [args...] | native-companion --bootstrap-fd N | daemon | companion --abi 64|32 | mount [--force] [--dry-run] | ctl <command> [args] | boot <command> [args]")),
     }
 }
 

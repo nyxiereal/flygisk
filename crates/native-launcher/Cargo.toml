@@ -1,0 +1,10 @@
+[package]
+name = "flygisk-native-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+flygisk-native-common = { path = "../native-common" }
+flygisk-abi = { path = "../flygisk-abi" }

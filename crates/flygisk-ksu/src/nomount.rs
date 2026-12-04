@@ -100,13 +100,33 @@ pub fn execute(root: &Path) -> io::Result<Vec<String>> {
     Ok(loaded)
 }
 
-fn run(binary: &Path, args: &[&std::ffi::OsStr], timeout: Duration) -> io::Result<String> {
-    let mut child = Command::new(binary)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+pub(crate) fn run(
+    binary: &Path,
+    args: &[&std::ffi::OsStr],
+    timeout: Duration,
+) -> io::Result<String> {
     let deadline = Instant::now() + timeout;
+    let mut child = loop {
+        match Command::new(binary)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => break child,
+            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "executable remained busy",
+                    ));
+                }
+                // A concurrent fork can briefly inherit an installer or fixture's write descriptor.
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    };
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -115,7 +135,7 @@ fn run(binary: &Path, args: &[&std::ffi::OsStr], timeout: Duration) -> io::Resul
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(result.err().unwrap_or_else(|| {
-                    io::Error::new(io::ErrorKind::TimedOut, "nm command timed out")
+                    io::Error::new(io::ErrorKind::TimedOut, "root-manager command timed out")
                 }));
             }
         }
@@ -125,7 +145,7 @@ fn run(binary: &Path, args: &[&std::ffi::OsStr], timeout: Duration) -> io::Resul
         let detail = String::from_utf8_lossy(&output.stderr);
         let detail: String = detail.trim().chars().take(512).collect();
         return Err(io::Error::other(if detail.is_empty() {
-            format!("nm exited with {}", output.status)
+            format!("{} exited with {}", binary.display(), output.status)
         } else {
             detail
         }));
@@ -154,8 +174,10 @@ mod tests {
         }
         fn cli(&self, script: &str) {
             let path = self.0.join("modules/nomount/bin/nm");
-            fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            let temporary = path.with_extension("tmp");
+            fs::write(&temporary, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::rename(temporary, path).unwrap();
         }
         fn state(&self) -> NoMountState {
             NoMountState::detect_at(
@@ -246,5 +268,22 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn briefly_open_write_descriptors_do_not_make_cli_execution_fail() {
+        let temp = Temp::new();
+        temp.cli("echo v2.3.1");
+        let binary = temp.0.join("modules/nomount/bin/nm");
+        let writer = fs::OpenOptions::new().write(true).open(&binary).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(writer);
+        });
+        assert_eq!(
+            run(&binary, &[], Duration::from_secs(1)).unwrap().trim(),
+            "v2.3.1"
+        );
+        release.join().unwrap();
     }
 }

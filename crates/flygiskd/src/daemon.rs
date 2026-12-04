@@ -5,7 +5,6 @@ use flygisk_abi::config::{AppPolicy, MODULE_DIR};
 use flygisk_abi::ipc::*;
 use flygisk_abi::zygisk::{
     PROCESS_GRANTED_ROOT, PROCESS_IS_FIRST_STARTED, PROCESS_IS_MANAGER, PROCESS_ON_DENYLIST,
-    PROCESS_ROOT_IS_KSU,
 };
 use flygisk_abi::EntryArgs;
 use flygisk_ptracer::{InjectionResult, MonitorConfig};
@@ -306,15 +305,13 @@ fn serve_process_session(stream: UnixStream, shared: Arc<Shared>) -> io::Result<
 
                 let pkg = package_from_process(&nice_name, &app_data_dir);
                 let (flags, mut policy_bits, mod_list, want_umount, ksu_umount) = {
-                    let state = lock(&shared.state)?;
-                    let (granted_root, ksu_umount) = state.ksu.query_uid_flags(uid);
-                    let is_manager = !is_system_server && state.ksu.manager_uid() == Some(uid);
+                    let mut state = lock(&shared.state)?;
+                    state.root.refresh();
+                    let (granted_root, ksu_umount) = state.root.query_uid_flags(&state.ksu, uid, &nice_name);
+                    let is_manager = !is_system_server && state.root.manager_uid(&state.ksu).is_some_and(|manager| manager % 100000 == uid % 100000);
                     let app_policy = state.config.app_policy(&pkg);
 
-                    let mut flags = 0u32;
-                    if state.ksu.ksu_version().is_some() {
-                        flags |= PROCESS_ROOT_IS_KSU;
-                    }
+                    let mut flags = state.root.kind.flag();
                     if !is_system_server
                         && shared
                             .first_process_started
@@ -652,7 +649,9 @@ pub fn run() -> io::Result<()> {
     let monitor_shared = Arc::clone(&shared);
     let log_path_for_monitor = paths.log.clone();
     let sock_bytes = process_sock_addr.as_bytes().to_vec();
-    let expect_32bit = Path::new("/system/bin/app_process32").is_file();
+    let zygote_property = std::process::Command::new("/system/bin/getprop").arg("ro.zygote").output()?;
+    let (expect_64bit, expect_32bit) = flygisk_ptracer::expected_zygotes(&String::from_utf8_lossy(&zygote_property.stdout))
+        .ok_or_else(|| io::Error::other("unsupported ro.zygote configuration"))?;
     let monitor_handle = std::thread::Builder::new()
         .name("flygisk-monitor".into())
         .spawn(move || {
@@ -662,6 +661,7 @@ pub fn run() -> io::Result<()> {
                 entry_args: EntryArgs::new(64, &sock_bytes, debug_log),
                 zygote64_pid,
                 zygote32_pid,
+                expect_64bit,
                 expect_32bit,
             };
             let log_cb = log_path_for_monitor.clone();
@@ -684,6 +684,8 @@ pub fn run() -> io::Result<()> {
             });
             if let Err(e) = res {
                 let _ = control::append_log(&log_path_for_monitor, &format!("monitor exited: {e}"));
+                let _ = crate::boot::command(&["fail".into(), format!("Zygote monitor failed: {e}")]);
+                STOP.store(true, Ordering::Relaxed);
             }
         })?;
 

@@ -1,0 +1,12 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="meow.nyx.flygisk.target">
+  <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
+  <application android:label="Flygisk verification target" android:allowBackup="false">
+    <activity android:name="meow.nyx.flygisk.validation.Entry" android:exported="true">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+  </application>
+  <instrumentation android:name="meow.nyx.flygisk.validation.Runner" android:targetPackage="meow.nyx.flygisk.target" android:functionalTest="true" />
+</manifest>

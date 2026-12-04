@@ -7,10 +7,13 @@ members = [
     "crates/flygisk-zygisk",
     "crates/flygisk-ptracer",
     "crates/flygiskd",
+    "crates/native-common",
+    "crates/native-launcher",
+    "crates/native-host",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 

@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="meow.nyx.flygisk.validation">
+  <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
+  <application android:label="Flygisk verification" android:allowBackup="false">
+    <meta-data android:name="xposedmodule" android:value="true" />
+    <meta-data android:name="xposeddescription" android:value="Temporary Flygisk runtime conformance check" />
+    <meta-data android:name="xposedminversion" android:value="82" />
+  </application>
+</manifest>

@@ -1,7 +1,7 @@
 //! Validated launch records and the independently declared native module ABI.
 
 use libc::{c_char, c_int, c_void};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -69,6 +69,7 @@ pub struct ModuleRecord {
     pub fd: RawFd,
     pub dev: u64,
     pub ino: u64,
+    pub has_companion: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -212,7 +213,7 @@ pub fn module_library(root: &Path, input: &Path) -> io::Result<PathBuf> {
     Ok(library)
 }
 
-pub fn parse_manifest(text: &str) -> io::Result<Vec<(String, String)>> {
+pub fn parse_manifest(text: &str) -> io::Result<Vec<(String, String, bool)>> {
     if text.len() > MAX_BYTES || text.contains('\0') {
         return Err(invalid("native manifest exceeds limits"));
     }
@@ -223,13 +224,26 @@ pub fn parse_manifest(text: &str) -> io::Result<Vec<(String, String)>> {
             continue;
         }
         let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() != 2 || fields.iter().any(|s| s.len() > 4096) || entries.len() >= 512 {
+        let (selector, library, companion) = match fields.as_slice() {
+            [selector, library] if *library != "companion" => (*selector, *library, false),
+            [selector, "companion", library] | [selector, library, "companion"]
+                if *library != "companion" =>
+            {
+                (*selector, *library, true)
+            }
+            _ => {
+                return Err(invalid(format!(
+                    "invalid zn_modules.txt line {}",
+                    number + 1
+                )))
+            }
+        };
+        if fields.iter().any(|s| s.len() > 4096) || entries.len() >= 512 {
             return Err(invalid(format!(
                 "invalid zn_modules.txt line {}",
                 number + 1
             )));
         }
-        let selector = fields[0];
         if let Some(path) = selector.strip_prefix("path=") {
             if !Path::new(path).is_absolute() || path.is_empty() {
                 return Err(invalid("path selector must be absolute"));
@@ -241,7 +255,7 @@ pub fn parse_manifest(text: &str) -> io::Result<Vec<(String, String)>> {
         } else {
             return Err(invalid("unknown native manifest selector"));
         }
-        entries.push((selector.to_owned(), fields[1].to_owned()));
+        entries.push((selector.to_owned(), library.to_owned(), companion));
     }
     Ok(entries)
 }
@@ -322,7 +336,7 @@ pub fn collect_init_rules(
         if !marker(&manifest) {
             continue;
         }
-        let entries = (|| -> io::Result<Vec<(String, String)>> {
+        let entries = (|| -> io::Result<Vec<(String, String, bool)>> {
             let manifest = canonical_file(&manifest, false)?;
             if !manifest.starts_with(&canonical) {
                 return Err(invalid("native manifest escapes module"));
@@ -338,7 +352,7 @@ pub fn collect_init_rules(
                 continue;
             }
         };
-        for (selector, _) in entries {
+        for (selector, _, _) in entries {
             if let Some(path) = selector.strip_prefix("path=") {
                 index.paths.insert(PathBuf::from(path));
                 if let Ok(resolved) = fs::canonicalize(path) {
@@ -356,7 +370,7 @@ pub fn select_modules_for_init(
     modules_root: &Path,
     executable: &Path,
     disabled: &[String],
-) -> io::Result<(Vec<PathBuf>, Vec<String>)> {
+) -> io::Result<(Vec<(PathBuf, bool)>, Vec<String>)> {
     let modules_root = fs::canonicalize(modules_root)?;
     let mut directories = Vec::new();
     for (index, entry) in fs::read_dir(&modules_root)?.take(1025).enumerate() {
@@ -371,7 +385,7 @@ pub fn select_modules_for_init(
     }
     directories.sort();
     let identity = elf_identity(executable, true)?;
-    let mut libraries = BTreeSet::new();
+    let mut libraries = BTreeMap::new();
     let mut warnings = Vec::new();
     for root in directories {
         let Some(id) = root.file_name().and_then(|n| n.to_str()) else {
@@ -398,7 +412,7 @@ pub fn select_modules_for_init(
         if !marker(&manifest) {
             continue;
         }
-        let entries = (|| -> io::Result<Vec<(String, String)>> {
+        let entries = (|| -> io::Result<Vec<(String, String, bool)>> {
             let manifest = canonical_file(&manifest, false)?;
             if !manifest.starts_with(&canonical) {
                 return Err(invalid("native manifest escapes module"));
@@ -414,7 +428,7 @@ pub fn select_modules_for_init(
                 continue;
             }
         };
-        for (selector, library) in entries {
+        for (selector, library, companion) in entries {
             let matches = if let Some(path) = selector.strip_prefix("path=") {
                 Path::new(path) == executable
                     || fs::canonicalize(path).ok().is_some_and(|p| p == executable)
@@ -446,11 +460,11 @@ pub fn select_modules_for_init(
                     continue;
                 }
             }
-            if libraries.len() >= MAX_MODULES && !libraries.contains(&library) {
+            if libraries.len() >= MAX_MODULES && !libraries.contains_key(&library) {
                 warnings.push(format!("{id}: native module limit ({MAX_MODULES}) reached"));
                 break;
             }
-            libraries.insert(library);
+            *libraries.entry(library).or_insert(false) |= companion;
         }
     }
     Ok((libraries.into_iter().collect(), warnings))
@@ -460,7 +474,7 @@ pub fn select_modules(
     modules_root: &Path,
     executable: &Path,
     disabled: &[String],
-) -> io::Result<Vec<PathBuf>> {
+) -> io::Result<Vec<(PathBuf, bool)>> {
     let modules_root = fs::canonicalize(modules_root)?;
     let mut directories = Vec::new();
     for (index, entry) in fs::read_dir(&modules_root)?.take(1025).enumerate() {
@@ -475,7 +489,7 @@ pub fn select_modules(
     }
     directories.sort();
     let identity = elf_identity(executable, true)?;
-    let mut libraries = BTreeSet::new();
+    let mut libraries = BTreeMap::new();
     for root in directories {
         let Some(id) = root.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -504,7 +518,7 @@ pub fn select_modules(
         }
         let content = String::from_utf8(read_bounded(&manifest, MAX_BYTES)?)
             .map_err(|_| invalid("native manifest is not UTF-8"))?;
-        for (selector, library) in parse_manifest(&content)? {
+        for (selector, library, companion) in parse_manifest(&content)? {
             let matches = if let Some(path) = selector.strip_prefix("path=") {
                 fs::canonicalize(path).ok().is_some_and(|p| p == executable)
             } else {
@@ -519,7 +533,7 @@ pub fn select_modules(
                     "matching native module has the wrong ELF architecture",
                 ));
             }
-            libraries.insert(library);
+            *libraries.entry(library).or_insert(false) |= companion;
             if libraries.len() > MAX_MODULES {
                 return Err(invalid("too many matching native libraries"));
             }
@@ -547,6 +561,7 @@ pub fn open_record(root: &Path, library: &Path) -> io::Result<(ModuleRecord, Fil
             fd: file.as_raw_fd(),
             dev: metadata.dev(),
             ino: metadata.ino(),
+            has_companion: false,
         },
         file,
     ))
@@ -561,7 +576,7 @@ fn push_text(out: &mut Vec<u8>, value: &Path) -> io::Result<()> {
 
 impl Bootstrap {
     pub fn encode(&self) -> io::Result<Vec<u8>> {
-        let mut out = b"FGNATIVE\x01".to_vec();
+        let mut out = b"FGNATIVE\x02".to_vec();
         out.push(self.role);
         out.extend_from_slice(&self.control_fd.to_le_bytes());
         out.extend_from_slice(&self.executable_dev.to_le_bytes());
@@ -579,6 +594,7 @@ impl Bootstrap {
             out.extend_from_slice(&module.fd.to_le_bytes());
             out.extend_from_slice(&module.dev.to_le_bytes());
             out.extend_from_slice(&module.ino.to_le_bytes());
+            out.push(u8::from(module.has_companion));
         }
         if out.len() > MAX_BYTES {
             return Err(invalid("bootstrap exceeds limit"));
@@ -615,7 +631,7 @@ impl Bootstrap {
             }
             Ok(path)
         }
-        if bytes.len() > MAX_BYTES || take::<9>(&mut bytes)? != *b"FGNATIVE\x01" {
+        if bytes.len() > MAX_BYTES || take::<9>(&mut bytes)? != *b"FGNATIVE\x02" {
             return Err(invalid("invalid native bootstrap magic or size"));
         }
         let role = take::<1>(&mut bytes)?[0];
@@ -644,6 +660,11 @@ impl Bootstrap {
             let fd = i32::from_le_bytes(take(&mut bytes)?);
             let dev = u64::from_le_bytes(take(&mut bytes)?);
             let ino = u64::from_le_bytes(take(&mut bytes)?);
+            let has_companion = match take::<1>(&mut bytes)?[0] {
+                0 => false,
+                1 => true,
+                _ => return Err(invalid("invalid native companion flag")),
+            };
             if root.parent() != Some(modules_root.as_path())
                 || !library.starts_with(&root)
                 || fd < 3
@@ -660,6 +681,7 @@ impl Bootstrap {
                 fd,
                 dev,
                 ino,
+                has_companion,
             });
         }
         if !bytes.is_empty() {
@@ -925,6 +947,7 @@ mod tests {
                 fd: 7,
                 dev: 1,
                 ino: 3,
+                has_companion: true,
             }],
         }
     }
@@ -951,11 +974,14 @@ mod tests {
     fn manifest_accepts_scopes_and_rejects_malformed_records() {
         assert_eq!(
             parse_manifest(
-                "# comment\nname=probe native/module.so\npath=/module/probe /modules/a/module.so\n"
+                "# comment\nname=probe native/module.so\npath=/module/probe companion /modules/a/module.so\nname=other native/other.so companion\n"
             )
-            .unwrap()
-            .len(),
-            2
+            .unwrap(),
+            vec![
+                ("name=probe".into(), "native/module.so".into(), false),
+                ("path=/module/probe".into(), "/modules/a/module.so".into(), true),
+                ("name=other".into(), "native/other.so".into(), true),
+            ]
         );
         for input in [
             "name= lib.so",
@@ -963,6 +989,9 @@ mod tests {
             "path=relative lib.so",
             "unknown=x lib.so",
             "name=probe lib.so extra",
+            "name=probe companion",
+            "name=probe companion companion",
+            "name=probe companion lib.so extra",
             "name=probe lib\0.so",
         ] {
             assert!(parse_manifest(input).is_err(), "{input:?}");
@@ -1039,6 +1068,20 @@ mod tests {
         assert!(Bootstrap::decode(&bad.encode().unwrap()).is_err());
     }
     #[test]
+    fn bootstrap_preserves_and_validates_companion_declarations() {
+        for declared in [false, true] {
+            let mut data = bootstrap();
+            data.modules[0].has_companion = declared;
+            let mut bytes = data.encode().unwrap();
+            assert_eq!(Bootstrap::decode(&bytes).unwrap(), data);
+            *bytes.last_mut().unwrap() = 2;
+            assert!(Bootstrap::decode(&bytes).is_err());
+            bytes = data.encode().unwrap();
+            bytes[8] = 1;
+            assert!(Bootstrap::decode(&bytes).is_err());
+        }
+    }
+    #[test]
     fn bootstrap_rejects_wrong_role_count_and_oversized_input() {
         let mut data = bootstrap();
         data.role = ROLE_INIT_HOST;
@@ -1064,7 +1107,7 @@ mod tests {
         fs::create_dir_all(&disabled).unwrap();
         fs::write(
             good.join("zn_modules.txt"),
-            "name=rss_hwm_reset lib64.so\npath=/system/bin/drmserver lib32.so\n",
+            "name=rss_hwm_reset companion lib64.so\npath=/system/bin/drmserver lib32.so companion\n",
         )
         .unwrap();
         fs::write(bad.join("zn_modules.txt"), "invalid-line\n").unwrap();
@@ -1106,14 +1149,23 @@ mod tests {
         fs::write(
             root.join("zn_modules.txt"),
             format!(
-                "name=probe module.so\npath={} module.so\n",
+                "name=probe module.so\npath={} companion module.so\n",
                 executable.display()
             ),
         )
         .unwrap();
         assert_eq!(
             select_modules(&modules, &executable, &[]).unwrap(),
-            [root.join("module.so")]
+            [(root.join("module.so"), true)]
+        );
+        assert_eq!(
+            select_modules_for_init(&modules, &executable, &[]).unwrap(),
+            (vec![(root.join("module.so"), true)], vec![])
+        );
+        fs::write(root.join("zn_modules.txt"), "name=probe module.so\n").unwrap();
+        assert_eq!(
+            select_modules(&modules, &executable, &[]).unwrap(),
+            [(root.join("module.so"), false)]
         );
         assert!(select_modules(&modules, &executable, &["test".into()])
             .unwrap()

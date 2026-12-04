@@ -27,6 +27,7 @@ def build(output):
         native=module/'native'/abi;native.mkdir(parents=True,exist_ok=True)
         flags=['-x','c++','-std=c++17','-O1','-fPIC','-fno-exceptions','-fno-rtti','-fno-builtin','-Wall','-Wextra','-Werror','-Wl,-z,relro,-z,now','-Wl,--build-id=none']
         provider=folder/'libnative_fixture.so'
+        run(compiler,*flags,'-shared',SOURCE/'plt_fixture.cpp','-o',folder/'libplt_fixture.so')
         run(compiler,*flags,'-shared',SOURCE/'provider.cpp','-Wl,-soname,libnative_fixture.so','-o',provider)
         debugdata=folder/'debugdata.xz';debugdata.write_bytes(lzma.compress(provider.read_bytes()))
         run(compiler.parent/'llvm-strip','--strip-all',provider)
@@ -35,9 +36,9 @@ def build(output):
         executable=folder/f'native-probe{bits}'
         run(compiler,*flags,SOURCE/'probe.cpp','-L',folder,'-lnative_fixture','-Wl,-rpath,$ORIGIN','-Wl,--export-dynamic','-o',executable)
         library=native/'module.so'
-        run(compiler,*flags,'-shared',SOURCE/'module.cpp','-ldl','-o',library)
-        manifest.extend([f'name=native-probe{bits} native/{abi}/module.so',
-                         f'path=/data/adb/modules/flygisk_test_native/bin/{abi}/native-probe{bits} native/{abi}/module.so'])
+        run(compiler,*flags,'-shared',SOURCE/'module.cpp',SOURCE/'compat.cpp','-ldl','-landroid','-o',library)
+        manifest.extend([f'name=native-probe{bits} companion native/{abi}/module.so',
+                         f'path=/data/adb/modules/flygisk_test_native/bin/{abi}/native-probe{bits} native/{abi}/module.so companion'])
         print(f'{abi}: {executable}',flush=True)
     (module/'zn_modules.txt').write_text('\n'.join(manifest)+'\n')
     launcher=output/'launcher'

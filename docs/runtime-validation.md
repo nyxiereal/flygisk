@@ -87,7 +87,53 @@ init services:
   `argv_literal: true`, and `pass: true`.
 
 All temporary init-attachment fixtures and report files were removed, and the
-original `config.conf` (`init_attach=0` default) was restored.
+original `config.conf` was restored. That initial revision required opt-in;
+the native compatibility revision below enables declared targets by default.
+
+## Zygisk Next native compatibility
+
+The native compatibility revision fixes rejection of the public sample's
+three-field manifest, lazy companion startup from a file-open hook, concurrent
+PLT requests, selection of one ELF load by its base, and inline restoration
+beside another independent hook. It carries the manifest's companion permission
+through the versioned bootstrap. Native-only modules now have loading controls
+in KernelSU's built-in WebUI.
+
+The unmodified API 3 library from
+[ZygiskNextModuleSample at `3dd921b`](https://github.com/5ec1cff/ZygiskNextModuleSample/tree/3dd921bef650086685eac64c75bd833a1c766ad3)
+passed in both ABIs. Its manifest targeted an owned executable rather than
+`adbd`. Both PLT and inline replacements executed, and the root companion
+received the owned executable's file-open requests. Terminating each verified
+sample companion and opening another file recovered the connection without a
+deadlock in both ABIs.
+
+The installed API 4 probes passed all eleven checks, with final mask `2047`,
+in ARM64 and ARM32. The additional checks cover two concurrent callers completing
+100 PLT hook and restoration pairs, isolation between two loads of the same ELF,
+and unhooking one function while a neighboring hook remains active. Those checks
+run after `main` begins because Android holds the loader lock during initial
+constructors. The original eight callback checks still pass before `main`.
+
+Without a `companion` declaration, the native probe received no companion and
+reported the expected mask `2015`. A disabled fixture loaded no module and
+reported mask zero. Non-root and outside-module launches failed before loading.
+
+After installing the package through KernelSU and rebooting with the original
+configuration, native attachment activated without adding an `init_attach`
+setting. ARM32 `drmserver` passed at boot as UID 1019 and ARM64 `rss_hwm_reset`
+passed on demand as UID 9999, both with mask `255` and root companion IPC.
+The boot guard was ready in one attempt with zero failures.
+
+Disabling the native init fixture through the built-in WebUI prevented its next
+service load. Re-enabling it restored the passing callback. Setting
+`init_attach=0` stopped the tracer and returned PID 1's `TracerPid` to zero.
+Vector's owned Java hook still returned `hooked-by-vector` in both ABIs.
+
+All 103 host Rust tests and 12 Python tests passed. All workspace Android test
+binaries compiled in both ABIs. The ABI, PLT, and native-common unit binaries
+also passed on the Redmi, 36 tests in each ABI. All 53 installed package files
+checked against the ZIP matched their SHA-256 hashes. Clippy completed with
+warnings; this change does not establish a warning-free workspace.
 
 ## Platform limits
 
@@ -105,14 +151,16 @@ device's Android 14 runtime have compile and layout coverage only.
 
 ## Build checks
 
-The final workspace passed 95 Rust tests and 12 Python packaging and boot-hook
+The final workspace passed 103 Rust tests and 12 Python packaging and boot-hook
 tests. Both Android release architectures and the full workspace Android test
 binaries compiled with the pinned toolchain.
 Repeated packaging produced identical ZIP bytes. JavaScript and shell syntax,
 workflow YAML parsing, and Git whitespace checks passed.
 
-The installed package matched the hashes of all 23 runtime files checked.
+The installed package matched the hashes of all 53 package files checked.
 The final guard revision passed both native probes again after installation.
 All temporary fixture modules, APKs, launcher files, and device test binaries
-were removed. The final boot completed in one attempt with zero failures,
-only Vector as a Zygisk module, and the original Flygisk configuration intact.
+were removed. The final cleanup boot completed after two daemon startup
+attempts with zero failed boots, only Vector as a Zygisk module, and the
+original configuration bytes intact. With no native manifests installed, the
+tracer stayed stopped and PID 1's `TracerPid` was zero.

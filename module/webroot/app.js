@@ -297,12 +297,13 @@
       const badges = [];
       if (m.has_arm64) badges.push(`<span class="badge ok">arm64-v8a</span>`);
       if (m.has_arm32) badges.push(`<span class="badge ok">armeabi-v7a</span>`);
+      if (m.has_native) badges.push(`<span class="badge ok">ZN native</span>`);
       if (m.has_system) badges.push(`<span class="badge accent">system mount</span>`);
       if (m.metamodule) badges.push(`<span class="badge accent">metamodule</span>`);
       if (!m.enabled) badges.push(`<span class="badge err">disabled in KSU</span>`);
-      if (!m.has_arm64 && !m.has_arm32) badges.push(`<span class="badge">non-zygisk</span>`);
+      if (!m.has_arm64 && !m.has_arm32 && !m.has_native) badges.push(`<span class="badge">non-zygisk</span>`);
 
-      const canToggle = Boolean(m.has_arm64 || m.has_arm32);
+      const canToggle = Boolean(m.has_arm64 || m.has_arm32 || m.has_native);
       const zygOn = Boolean(m.zygisk_enabled);
       return `
         <div class="row">
@@ -313,7 +314,7 @@
           </div>
           ${
             canToggle
-              ? `<button class="toggle ${zygOn ? "on" : ""}" data-mod-id="${escapeHtml(m.id)}" data-mod-next="${zygOn ? "off" : "on"}" type="button" role="switch" aria-checked="${zygOn}" aria-label="Zygisk for ${escapeHtml(m.name || m.id)}"><span class="switch-handle" aria-hidden="true"></span></button>`
+              ? `<button class="toggle ${zygOn ? "on" : ""}" data-mod-id="${escapeHtml(m.id)}" data-mod-next="${zygOn ? "off" : "on"}" type="button" role="switch" aria-checked="${zygOn}" aria-label="Module loading for ${escapeHtml(m.name || m.id)}"><span class="switch-handle" aria-hidden="true"></span></button>`
               : `<span class="badge">N/A</span>`
           }
         </div>

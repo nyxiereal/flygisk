@@ -64,7 +64,7 @@ impl Default for FlygiskConfig {
             restore_jni: true,
             strict_umount: true,
             auto_mount_fallback: true,
-            init_attach: false,
+            init_attach: true,
             debug_log: false,
             disabled_modules: Vec::new(),
             app_policies: BTreeMap::new(),
@@ -200,8 +200,8 @@ mod tests {
     #[test]
     fn config_roundtrip() {
         let mut cfg = FlygiskConfig::default();
-        assert!(!cfg.init_attach);
-        cfg.init_attach = true;
+        assert!(cfg.init_attach);
+        cfg.init_attach = false;
         cfg.debug_log = true;
         cfg.set_module_enabled("foo", false);
         cfg.set_app_policy("com.bank.app", AppPolicy::StealthSkip);
@@ -209,5 +209,6 @@ mod tests {
         let parsed = FlygiskConfig::parse(&s);
         assert_eq!(parsed, cfg);
         assert!(!FlygiskConfig::parse("init_attach=invalid\n").init_attach);
+        assert!(FlygiskConfig::parse("debug_log=0\n").init_attach);
     }
 }

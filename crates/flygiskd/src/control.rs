@@ -318,11 +318,19 @@ impl State {
             ),
             (
                 "mount_mode",
-                json::string(if active.is_none() && matches!(self.root.kind, flygisk_ksu::root::RootKind::Magisk | flygisk_ksu::root::RootKind::APatch) {
-                    self.root.kind.as_str()
-                } else {
-                    nomount.mount_mode(active.as_deref(), self.config.auto_mount_fallback)
-                }),
+                json::string(
+                    if active.is_none()
+                        && matches!(
+                            self.root.kind,
+                            flygisk_ksu::root::RootKind::Magisk
+                                | flygisk_ksu::root::RootKind::APatch
+                        )
+                    {
+                        self.root.kind.as_str()
+                    } else {
+                        nomount.mount_mode(active.as_deref(), self.config.auto_mount_fallback)
+                    },
+                ),
             ),
         ]))
     }
@@ -351,6 +359,7 @@ impl State {
                     ("zygisk_enabled", module.selected.to_string()),
                     ("has_arm64", module.has64.to_string()),
                     ("has_arm32", module.has32.to_string()),
+                    ("has_native", module.has_native.to_string()),
                     ("has_system", module.has_mounts.to_string()),
                     (
                         "metamodule",
@@ -578,6 +587,12 @@ mod tests {
         };
         fs::create_dir_all(paths.modules.join("example/zygisk")).unwrap();
         fs::write(paths.modules.join("example/zygisk/arm64-v8a.so"), "").unwrap();
+        fs::create_dir_all(paths.modules.join("native_only")).unwrap();
+        fs::write(
+            paths.modules.join("native_only/zn_modules.txt"),
+            "name=probe lib.so\n",
+        )
+        .unwrap();
         fs::write(
             &paths.packages,
             "com.example.app 10001 0 /data/user/0/com.example.app\n",
@@ -613,6 +628,14 @@ mod tests {
             .command(&args(&["modules"]))
             .unwrap()
             .contains("\"has_arm64\":true"));
+        assert!(state
+            .command(&args(&["modules"]))
+            .unwrap()
+            .contains("\"has_native\":true"));
+        state
+            .command(&args(&["module-toggle", "native_only", "off"]))
+            .unwrap();
+        assert!(FlygiskConfig::load(&paths.config).is_module_disabled("native_only"));
         assert!(state
             .command(&args(&["apps"]))
             .unwrap()

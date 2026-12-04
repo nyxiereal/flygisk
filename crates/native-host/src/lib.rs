@@ -7,6 +7,7 @@ use flygisk_abi::ipc::{peer_cred, recv_frame, send_frame};
 use flygisk_native_common::*;
 use libc::{c_char, c_int, c_void};
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     io,
     os::{
@@ -23,7 +24,10 @@ use std::{
 
 static RESOLVERS: OnceLock<Mutex<BTreeMap<usize, Arc<symbols::Resolver>>>> = OnceLock::new();
 static MODULES: OnceLock<Mutex<BTreeMap<usize, Arc<Mutex<companion::Backend>>>>> = OnceLock::new();
-static INLINE: Mutex<BTreeMap<usize, (usize, Vec<u8>)>> = Mutex::new(BTreeMap::new());
+static INLINE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+thread_local! {
+    static CONNECTING_COMPANION: Cell<bool> = const { Cell::new(false) };
+}
 static SHADOWHOOK_NOTHING_FD: AtomicI32 = AtomicI32::new(-1);
 static ORIG_SHADOWHOOK_DLOPEN: AtomicUsize = AtomicUsize::new(0);
 
@@ -64,32 +68,21 @@ unsafe extern "C" fn plt_hook(
         if name.as_bytes().is_empty() || !executable_pointer(replacement as usize) {
             return Err(invalid("invalid native PLT hook arguments"));
         }
-        let (dev, ino) = if let Some(image) = symbols::images()?
-            .into_iter()
-            .find(|image| image.base == base as usize)
-        {
-            (image.dev, image.ino)
-        } else {
-            // Non-root init services cannot stat FD-loaded module paths under /data/adb;
-            // identify the mapping directly from /proc/self/maps.
-            let maps = flygisk_plt::maps::self_maps()?;
-            let mapping = maps
-                .iter()
-                .find(|m| m.start == base as usize && m.inode != 0)
-                .ok_or_else(|| invalid("PLT image base is not currently loaded"))?;
-            (
-                libc::makedev(mapping.device_major, mapping.device_minor) as u64,
-                mapping.inode,
-            )
-        };
-        flygisk_plt::hook::plt_hook_register(
+        let maps = flygisk_plt::maps::self_maps()?;
+        let mapping = maps
+            .iter()
+            .find(|m| m.start == base as usize && m.inode != 0)
+            .ok_or_else(|| invalid("PLT image base is not currently loaded"))?;
+        let dev = libc::makedev(mapping.device_major, mapping.device_minor);
+        let ino = mapping.inode;
+        if !flygisk_plt::hook::plt_hook_at_base(
+            base as usize,
             dev as _,
             ino as _,
             name.as_ptr(),
             replacement,
             original,
-        );
-        if !flygisk_plt::hook::plt_hook_commit() {
+        ) {
             return Err(invalid("native PLT hook could not patch its symbol"));
         }
         Ok(())
@@ -115,11 +108,7 @@ mod engine {
     }
     #[link(name = "android")]
     extern "C" {
-        fn android_dlopen_ext(
-            name: *const c_char,
-            flags: c_int,
-            ext: *const Ext,
-        ) -> *mut c_void;
+        fn android_dlopen_ext(name: *const c_char, flags: c_int, ext: *const Ext) -> *mut c_void;
     }
     #[link(name = "shadowhook")]
     extern "C" {
@@ -134,10 +123,7 @@ mod engine {
         fn shadowhook_unhook(stub: *mut c_void) -> c_int;
         fn shadowhook_get_errno() -> c_int;
     }
-    unsafe extern "C" fn dlopen_nothing_shim(
-        filename: *const c_char,
-        flags: c_int,
-    ) -> *mut c_void {
+    unsafe extern "C" fn dlopen_nothing_shim(filename: *const c_char, flags: c_int) -> *mut c_void {
         if !filename.is_null() {
             let name = core::ffi::CStr::from_ptr(filename).to_bytes();
             if name.ends_with(b"libshadowhook_nothing.so") {
@@ -178,16 +164,17 @@ mod engine {
                 let dev = libc::makedev(m.device_major, m.device_minor);
                 let ino = m.inode;
                 let mut orig: *mut c_void = core::ptr::null_mut();
-                flygisk_plt::hook::plt_hook_register(
+                let patched = flygisk_plt::hook::plt_hook_at_base(
+                    m.start,
                     dev as _,
                     ino as _,
                     b"dlopen\0".as_ptr().cast(),
                     dlopen_nothing_shim as *mut c_void,
                     &mut orig,
                 );
-                if flygisk_plt::hook::plt_hook_commit() && !orig.is_null() {
+                if patched && !orig.is_null() {
                     ORIG_SHADOWHOOK_DLOPEN.store(orig as usize, Ordering::Release);
-                    Some((dev, ino, orig))
+                    Some((m.start, dev, ino, orig))
                 } else {
                     None
                 }
@@ -196,15 +183,15 @@ mod engine {
             None
         };
         let status = shadowhook_init(1, false);
-        if let Some((dev, ino, orig)) = hooked_dev_ino {
-            flygisk_plt::hook::plt_hook_register(
+        if let Some((base, dev, ino, orig)) = hooked_dev_ino {
+            let _ = flygisk_plt::hook::plt_hook_at_base(
+                base,
                 dev as _,
                 ino as _,
                 b"dlopen\0".as_ptr().cast(),
                 orig,
                 core::ptr::null_mut(),
             );
-            let _ = flygisk_plt::hook::plt_hook_commit();
             ORIG_SHADOWHOOK_DLOPEN.store(0, Ordering::Release);
         }
         let old = SHADOWHOOK_NOTHING_FD.swap(-1, Ordering::AcqRel);
@@ -303,7 +290,7 @@ unsafe extern "C" fn inline_hook(
                 *original = core::ptr::null_mut();
                 return fail("inline hook did not change target code");
             }
-            hooks.insert(address, (stub, previous));
+            hooks.insert(address, stub);
             0
         }
         Err(error) => fail(error),
@@ -316,17 +303,14 @@ unsafe extern "C" fn inline_unhook(target: *mut c_void) -> c_int {
     let Ok(mut hooks) = INLINE.lock() else {
         return 1;
     };
-    let Some((stub, previous)) = hooks.get(&address) else {
+    let Some(stub) = hooks.get(&address) else {
         return fail("native inline target was not hooked");
     };
-    if !readable(address, previous.len(), libc::PROT_READ) {
+    if !readable(address, 1, libc::PROT_READ) {
         return fail("native inline target is no longer readable");
     }
     if let Err(error) = engine::unhook(*stub) {
         return fail(error);
-    }
-    if previous.as_slice() != core::slice::from_raw_parts(address as *const u8, previous.len()) {
-        return fail("inline unhook did not restore original code");
     }
     hooks.remove(&address);
     0
@@ -443,10 +427,18 @@ unsafe extern "C" fn connect_companion(handle: *mut c_void) -> c_int {
         report("invalid native companion module handle");
         return -1;
     };
-    let result = client
-        .lock()
-        .map_err(|_| invalid("native companion lock poisoned"))
-        .and_then(|mut client| client.connect());
+    // Companion recovery can call a module's file-open hook on this same thread.
+    let result = CONNECTING_COMPANION.with(|active| {
+        if active.replace(true) {
+            return Err(invalid("recursive native companion connection"));
+        }
+        let result = client
+            .lock()
+            .map_err(|_| invalid("native companion lock poisoned"))
+            .and_then(|mut client| client.connect());
+        active.set(false);
+        result
+    });
     match result {
         Ok(fd) => fd,
         Err(error) => {
@@ -491,9 +483,9 @@ fn initialize(fd: i32) -> io::Result<()> {
         {
             return Err(invalid("unsupported native module ABI or callback"));
         }
-        let client = Arc::new(Mutex::new(companion::Backend::Local(
-            companion::Client::new(bootstrap.clone(), record.clone()),
-        )));
+        let mut client = companion::Client::new(bootstrap.clone(), record.clone());
+        client.prepare()?;
+        let client = Arc::new(Mutex::new(companion::Backend::Local(client)));
         MODULES
             .get_or_init(Default::default)
             .lock()

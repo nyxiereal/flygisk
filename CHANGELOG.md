@@ -13,10 +13,17 @@ can reconnect within a bounded restart budget. The WebUI shows root-manager
 and boot-protection status.
 
 Native API v4 runs in explicitly launched module-owned services (`native-run`)
-and in init-spawned services when opt-in `init_attach=1` is enabled and an
+and in init-spawned services when `init_attach` is enabled and an
 enabled module declares `zn_modules.txt` targets. It includes symbol lookup,
 PLT hooks, inline hooks with restoration, and root-brokered companion IPC for
 non-root init services. HyperOS runtime callbacks remain unsupported.
+
+Native attachment now defaults on, preserves an explicit `init_attach=0`, and
+accepts the upstream manifest's optional `companion` marker. Native-only modules
+have WebUI loading controls. Declared companions start before explicit-launch
+callbacks and can recover when a module hooks file opens. Native PLT calls patch
+one requested image synchronously, including concurrent callers. Inline unhook
+preserves independent nearby hooks.
 
 Builds discover the Android NDK through standard environment variables and SDK
 paths. Versioned install ZIPs include licenses, SHA-256 files, and KernelSU

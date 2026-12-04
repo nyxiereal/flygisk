@@ -2,9 +2,8 @@
 
 Flygisk provides Native API v4 in two modes:
 
-1. Automatic init attachment (opt-in via `flygiskd ctl config-set init_attach 1`,
-   disabled by default): when `init_attach` is enabled and at least one enabled
-   module declares targets in `zn_modules.txt`, `flygiskd` runs a separate
+1. Automatic init attachment, enabled by default: when `init_attach` is enabled
+   and at least one enabled module declares targets in `zn_modules.txt`, `flygiskd` runs a separate
    `init-tracer` process attached to PID 1 (`init`) via `PTRACE_SEIZE`. Matching
    services spawned by `init` pause at `AT_ENTRY` after the dynamic linker
    finishes loading dependencies and before `main`, receive open
@@ -40,10 +39,12 @@ Put `zn_modules.txt` in the module directory. The grammar follows the
 
 ```text
 name=my-service native/arm64-v8a/module.so
-path=/data/adb/modules/example/bin/my-service native/arm64-v8a/module.so
+path=/data/adb/modules/example/bin/my-service companion native/arm64-v8a/module.so
 ```
 
-Each nonempty, non-comment line contains one scope and one library path.
+Each nonempty, non-comment line contains one scope, one library path, and an
+optional `companion` marker before or after the library path. The marker permits
+`connectCompanion` for that declaration. Without it, connections return `-1`.
 `name=` matches the canonical executable's filename; `path=` matches its
 canonical absolute path. Relative library paths start at the declaring module.
 Absolute library paths must still resolve inside that module. Parent traversal,
@@ -84,25 +85,29 @@ again, consumes the descriptors, and removes its preload/bootstrap environment
 before callbacks. Bootstrap and module descriptors regain close-on-exec before
 foreign callbacks. A bootstrap or load failure exits with status 125.
 
-Module libraries remain loaded for the service's lifetime. Each companion is a
-private root subprocess using `native-companion --bootstrap-fd N`, a sealed
+Module libraries remain loaded for the service's lifetime. Each declared
+companion is a private root subprocess using `native-companion --bootstrap-fd N`, a sealed
 one-module bootstrap, a private socket pair, and root peer checks. Its load
 callback runs once. Each `connectCompanion` request receives a separate stream
 socket, owned by the module. The client and callback must close their own
 endpoints. A dead companion is restarted on the next connection, with one retry.
 The private control connection closes when the host exits, ending the companion.
+The explicit launcher prepares declared companions before module callbacks.
+Recovery rejects recursive connections from a file-open hook on the same thread.
 This does not use or change the Android Zygisk daemon's companion protocol.
 
 ## API behavior
 
-PLT hooks use the existing `flygisk-plt` engine and identify the loaded image by
-its base and actual mapped device/inode. Passing the returned original pointer
-restores that import. Missing symbols, unknown bases, and failed patches return
+PLT hooks use the existing `flygisk-plt` engine and identify one loaded image by
+its base and actual mapped device/inode. Each native call applies its own request
+under the loader lock, with serialized patching and no shared pending queue.
+Passing the returned original pointer restores that import. Missing symbols, unknown bases, and failed patches return
 `ZN_FAILED`.
 
 Inline hooks use checksum-pinned ShadowHook in unique mode. An already hooked
-address is rejected. Unhooking uses its real restoration API and verifies the
-original bytes. Inputs and returned trampolines must be executable mappings.
+address is rejected. Unhooking uses its restoration API. The device fixtures
+check restored function behavior while a nearby independent hook remains active.
+Inputs and returned trampolines must be executable mappings.
 Failures return `ZN_FAILED`; unsupported environments are never reported as
 successful hooks. This API is provided for Android ARM/Thumb and AArch64.
 

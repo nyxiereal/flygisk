@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+unsigned native_compat_checks(const NativeApi *api);
 
 static int replacement_value(){return 41;}
 static int replacement_inline(int value){return value+41;}
@@ -62,6 +63,9 @@ static void loaded(void *self,const NativeApi *api){
     if(missing&&!wrong&&!absent)mask|=128;
     if(wrong)api->free_resolver(wrong);if(absent)api->free_resolver(absent);
     if(main_image)api->free_resolver(main_image);if(resolver)api->free_resolver(resolver);
+    auto *compat = reinterpret_cast<unsigned (**)(const NativeApi *)>(dlsym(RTLD_DEFAULT,"fixture_compat_check"));
+    auto *saved_api = reinterpret_cast<const NativeApi **>(dlsym(RTLD_DEFAULT,"fixture_api"));
+    if (compat && saved_api) { *compat = native_compat_checks; *saved_api = api; }
     *result=mask;
     fprintf(stderr,"FLYGISK_NATIVE_PROBE {\"phase\":\"module\",\"pid\":%d,\"mask\":%u,\"plt\":%s,\"inline\":%s,\"companion\":%s,\"companion_pid\":%u}\n",getpid(),mask,(mask&8)?"true":"false",(mask&16)?"true":"false",echo?"true":"false",reply.pid);
 }

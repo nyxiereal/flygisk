@@ -123,6 +123,7 @@ struct ElfRel {
 struct PendingHook {
     dev: dev_t,
     ino: ino_t,
+    base: Option<usize>,
     symbol: String,
     new_func: usize,
     old_func_out: usize,
@@ -137,6 +138,7 @@ struct SavedSlot {
 
 static MODULE_PENDING: Mutex<Vec<PendingHook>> = Mutex::new(Vec::new());
 static INTERNAL_SAVED: Mutex<Vec<SavedSlot>> = Mutex::new(Vec::new());
+static NATIVE_PATCH: Mutex<()> = Mutex::new(());
 
 struct ResolvedRequest {
     req_idx: usize,
@@ -243,6 +245,16 @@ unsafe extern "C" fn walk_phdr_cb(
         MatchTarget::DevInoList(reqs) => {
             for (req_idx, req) in reqs.iter().enumerate() {
                 if dev != req.dev || ino != req.ino {
+                    continue;
+                }
+                if req.base.is_some_and(|base| {
+                    phdrs
+                        .iter()
+                        .filter(|ph| ph.p_type == 1)
+                        .filter_map(|ph| load_bias.checked_add(ph.p_vaddr as usize))
+                        .min()
+                        != Some(base)
+                }) {
                     continue;
                 }
                 for slot_addr in
@@ -410,7 +422,12 @@ unsafe fn find_matching_slots(
         let bytes = core::slice::from_raw_parts(android_rela as *const u8, android_relasz);
         if let Ok(recs) = decode_aps2(bytes, is_64, true) {
             for r in recs {
-                check_reloc(&mut slots, r.offset as usize, r.symbol_index, r.relocation_type);
+                check_reloc(
+                    &mut slots,
+                    r.offset as usize,
+                    r.symbol_index,
+                    r.relocation_type,
+                );
             }
         }
     }
@@ -418,7 +435,12 @@ unsafe fn find_matching_slots(
         let bytes = core::slice::from_raw_parts(android_rel as *const u8, android_relsz);
         if let Ok(recs) = decode_aps2(bytes, is_64, false) {
             for r in recs {
-                check_reloc(&mut slots, r.offset as usize, r.symbol_index, r.relocation_type);
+                check_reloc(
+                    &mut slots,
+                    r.offset as usize,
+                    r.symbol_index,
+                    r.relocation_type,
+                );
             }
         }
     }
@@ -426,11 +448,7 @@ unsafe fn find_matching_slots(
     slots
 }
 
-unsafe fn patch_slot(
-    slot_addr: usize,
-    new_val: usize,
-    orig_prot: c_int,
-) -> io::Result<usize> {
+unsafe fn patch_slot(slot_addr: usize, new_val: usize, orig_prot: c_int) -> io::Result<usize> {
     let ps = page_size();
     let page_start = slot_addr & !(ps - 1);
     let need_mprotect = (orig_prot & libc::PROT_WRITE) == 0;
@@ -445,7 +463,12 @@ unsafe fn patch_slot(
     core::ptr::write_volatile(ptr, new_val);
 
     if need_mprotect {
-        let _ = mprotect(page_start as *mut c_void, ps, orig_prot);
+        if mprotect(page_start as *mut c_void, ps, orig_prot) != 0 {
+            let error = io::Error::last_os_error();
+            core::ptr::write_volatile(ptr, old_val);
+            let _ = mprotect(page_start as *mut c_void, ps, orig_prot);
+            return Err(error);
+        }
     }
     Ok(old_val)
 }
@@ -565,11 +588,80 @@ pub unsafe fn plt_hook_register(
         pending.push(PendingHook {
             dev,
             ino,
+            base: None,
             symbol: sym.to_owned(),
             new_func: new_func as usize,
             old_func_out: old_func as usize,
         });
     }
+}
+
+/// Applies one native hook to one loaded instance before releasing the loader lock.
+///
+/// # Safety
+/// `symbol` must be a readable C string and a non-null `old_func` must be writable.
+/// The replacement must remain executable while the hook is installed.
+pub unsafe fn plt_hook_at_base(
+    base: usize,
+    dev: dev_t,
+    ino: ino_t,
+    symbol: *const c_char,
+    new_func: *mut c_void,
+    old_func: *mut *mut c_void,
+) -> bool {
+    let Ok(_guard) = NATIVE_PATCH.lock() else {
+        return false;
+    };
+    if symbol.is_null() || new_func.is_null() {
+        return false;
+    }
+    let Ok(symbol) = CStr::from_ptr(symbol).to_str() else {
+        return false;
+    };
+    let Ok(maps) = self_maps() else { return false };
+    let request = [PendingHook {
+        dev,
+        ino,
+        base: Some(base),
+        symbol: symbol.to_owned(),
+        new_func: new_func as usize,
+        old_func_out: old_func as usize,
+    }];
+    struct Context<'a> {
+        walk: WalkCtx<'a>,
+        request: &'a PendingHook,
+        patched: bool,
+        failed: bool,
+    }
+    unsafe extern "C" fn apply(info: *mut dl_phdr_info, size: size_t, data: *mut c_void) -> c_int {
+        let context = &mut *data.cast::<Context<'_>>();
+        walk_phdr_cb(info, size, (&mut context.walk as *mut WalkCtx<'_>).cast());
+        for item in context.walk.found.drain(..) {
+            match patch_slot(item.slot_addr, context.request.new_func, item.orig_prot) {
+                Ok(original) => {
+                    if !context.patched && context.request.old_func_out != 0 {
+                        *(context.request.old_func_out as *mut *mut c_void) =
+                            original as *mut c_void;
+                    }
+                    context.patched = true;
+                }
+                Err(_) => context.failed = true,
+            }
+        }
+        0
+    }
+    let mut context = Context {
+        walk: WalkCtx {
+            maps: &maps,
+            target: MatchTarget::DevInoList(&request),
+            found: Vec::new(),
+        },
+        request: &request[0],
+        patched: false,
+        failed: false,
+    };
+    dl_iterate_phdr(Some(apply), (&mut context as *mut Context<'_>).cast());
+    context.patched && !context.failed
 }
 
 /// Zygisk API `pltHookCommit()`.
@@ -615,6 +707,39 @@ pub unsafe fn plt_hook_commit() -> bool {
 #[cfg(test)]
 mod tests {
     use super::SymbolMatch;
+
+    #[test]
+    fn slot_patch_restores_read_only_page_permissions() {
+        unsafe {
+            let size = super::page_size();
+            let memory = libc::mmap(
+                core::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(memory, libc::MAP_FAILED);
+            let slot = memory.cast::<usize>();
+            slot.write(17);
+            assert_eq!(libc::mprotect(memory, size, libc::PROT_READ), 0);
+            assert_eq!(
+                super::patch_slot(slot as usize, 23, libc::PROT_READ).unwrap(),
+                17
+            );
+            assert_eq!(slot.read(), 23);
+            let maps = super::self_maps().unwrap();
+            let mapping = maps.iter().find(|m| m.contains(slot as usize)).unwrap();
+            assert_eq!(mapping.protection, libc::PROT_READ);
+            assert_eq!(
+                super::patch_slot(slot as usize, 17, libc::PROT_READ).unwrap(),
+                23
+            );
+            assert_eq!(libc::munmap(memory, size), 0);
+            assert!(super::patch_slot(0, 0, libc::PROT_READ).is_err());
+        }
+    }
 
     #[test]
     fn symbol_match_distinguishes_exact_and_prefix() {

@@ -45,7 +45,7 @@ def build(output, target64, target32):
         library = native / "init_module.so"
         run(compiler, *flags, SOURCE / "init_module.cpp", "-ldl", "-o", library)
         if target:
-            manifest.append(f"{target} native/{abi}/init_module.so")
+            manifest.append(f"{target} companion native/{abi}/init_module.so")
         print(f"{abi}: {library}", flush=True)
     (module / "zn_modules.txt").write_text("\n".join(manifest) + "\n")
     print(module)

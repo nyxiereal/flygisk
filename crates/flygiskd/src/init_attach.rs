@@ -177,10 +177,7 @@ fn spawn_tracer(
     if let Ok(mut guard) = broker.tracer.lock() {
         *guard = Some(child);
     }
-    let _ = control::append_log(
-        log_path,
-        &format!("init-tracer started pid={child_pid}"),
-    );
+    let _ = control::append_log(log_path, &format!("init-tracer started pid={child_pid}"));
 
     let broker_bg = Arc::clone(broker);
     let state_bg = Arc::clone(state);
@@ -265,7 +262,7 @@ fn prepare_for_pid(
 
     let mut records = Vec::new();
     let mut module_files = Vec::new();
-    for (idx, library) in selected.into_iter().enumerate() {
+    for (idx, (library, has_companion)) in selected.into_iter().enumerate() {
         if root_file(&library, false).is_err() {
             continue;
         }
@@ -282,6 +279,7 @@ fn prepare_for_pid(
         };
         // Placeholder unique fd >= 3; receiver overwrites with its actual received fds.
         record.fd = 3 + idx as i32;
+        record.has_companion = has_companion;
         records.push(record);
         module_files.push(file);
     }
@@ -586,6 +584,7 @@ pub fn serve_native_init_session(
                     fd: -1,
                     dev: record.dev,
                     ino: record.ino,
+                    has_companion: record.has_companion,
                 },
             )
         })

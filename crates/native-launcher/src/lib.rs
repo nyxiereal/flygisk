@@ -59,6 +59,7 @@ impl NativeCompanionClient {
         host.set_write_timeout(Some(Duration::from_secs(5)))?;
         let metadata = fs::metadata(&companion)?;
         record.fd = library.as_raw_fd();
+        record.has_companion = self.record.has_companion;
         let bootstrap = Bootstrap {
             role: ROLE_COMPANION,
             executable: companion.clone(),
@@ -119,6 +120,9 @@ impl NativeCompanionClient {
     }
 
     pub fn connect(&mut self) -> io::Result<OwnedFd> {
+        if !self.record.has_companion {
+            return Err(invalid("native module did not declare a companion"));
+        }
         let mut error = invalid("native companion unavailable");
         for _ in 0..2 {
             if self
@@ -219,7 +223,7 @@ pub fn native_run(arguments: &[String]) -> io::Result<()> {
     let selected = select_modules(&modules_root, &executable, &config.disabled_modules)?;
     let mut files = Vec::new();
     let mut modules = Vec::new();
-    for library in selected {
+    for (library, has_companion) in selected {
         root_file(&library, false)?;
         let relative = library
             .strip_prefix(&modules_root)
@@ -229,7 +233,8 @@ pub fn native_run(arguments: &[String]) -> io::Result<()> {
             .next()
             .ok_or_else(|| invalid("missing native module id"))?;
         let root = modules_root.join(id);
-        let (record, file) = open_record(&root, &library)?;
+        let (mut record, file) = open_record(&root, &library)?;
+        record.has_companion = has_companion;
         modules.push(record);
         files.push(file);
     }
@@ -324,6 +329,9 @@ pub fn native_companion(arguments: &[String]) -> io::Result<()> {
     let control = unsafe { OwnedFd::from_raw_fd(bootstrap.control_fd) };
     cloexec(control.as_raw_fd(), true)?;
     let record = &bootstrap.modules[0];
+    if !record.has_companion {
+        return Err(invalid("native module did not declare a companion"));
+    }
     let library_fd = unsafe { OwnedFd::from_raw_fd(record.fd) };
     let handle = unsafe { load_library(record)? };
     drop(library_fd);

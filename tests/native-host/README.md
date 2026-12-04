@@ -52,7 +52,7 @@ Each process must exit 0. Output includes:
 ```text
 FLYGISK_NATIVE_PROBE {"phase":"module",...,"mask":255,"plt":true,"inline":true,"companion":true,...}
 flygisk_native: loaded 1 native module(s) before main
-FLYGISK_NATIVE_PROBE {"phase":"main",...,"before_main":true,"mask":255,"argv_literal":true,"pass":true}
+FLYGISK_NATIVE_PROBE {"phase":"main",...,"before_main":true,"mask":2047,"argv_literal":true,"pass":true}
 ```
 
 The probe mask records:
@@ -67,13 +67,23 @@ The probe mask records:
 - 64: a duplicate inline hook and a second unhook were rejected.
 - 128: missing symbols reset size to zero; wrong-base and missing-image resolvers
   returned null.
+- 256: unhooking one function leaves a nearby independent inline hook working.
+- 512: a PLT hook affects only the requested load of an ELF loaded twice.
+- 1024: two threads each complete 50 PLT hook and restoration pairs with valid
+  original pointers before each call returns.
+
+The last three checks run from `main`. Android holds the loader lock while
+initial constructors run, so a constructor must not join worker threads that
+need that lock. The module callback records mask 255 before `main`; the final
+mask is 2047.
 
 The expected negative API cases emit `flygisk_native` diagnostics. Those lines
 are part of the probe. The hidden symbol and direct hooks belong to the fixture;
 no system library's code is patched by the fixture module. ShadowHook manages
 its own process-local loader support internally.
 
-Both `name=` and `path=` declarations select the same library. Loading one
+Both `name=` and `path=` declarations select the same library and declare
+`companion` in both supported positions. Loading one
 module rather than two confirms deduplication. The semicolon, substitution
 syntax, and asterisk in the argument must reach the executable literally.
 

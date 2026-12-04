@@ -65,6 +65,12 @@ impl Client {
             running: None,
         }
     }
+    pub fn prepare(&mut self) -> io::Result<()> {
+        if self.record.has_companion {
+            self.start()?;
+        }
+        Ok(())
+    }
     fn start(&mut self) -> io::Result<()> {
         require_root()?;
         let companion = canonical_file(&self.bootstrap.companion, true)?;
@@ -78,6 +84,7 @@ impl Client {
         host.set_write_timeout(Some(Duration::from_secs(5)))?;
         let metadata = fs::metadata(&companion)?;
         record.fd = library.as_raw_fd();
+        record.has_companion = self.record.has_companion;
         let bootstrap = Bootstrap {
             role: ROLE_COMPANION,
             executable: companion.clone(),
@@ -136,6 +143,9 @@ impl Client {
         }
     }
     pub fn connect(&mut self) -> io::Result<i32> {
+        if !self.record.has_companion {
+            return Err(invalid("native module did not declare a companion"));
+        }
         let mut error = invalid("native companion unavailable");
         for _ in 0..2 {
             if self

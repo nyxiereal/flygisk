@@ -14,6 +14,7 @@ pub struct Module {
     pub selected: bool,
     pub has64: bool,
     pub has32: bool,
+    pub has_native: bool,
     pub has_mounts: bool,
 }
 
@@ -49,6 +50,7 @@ pub fn scan(root: &Path, config: &FlygiskConfig) -> io::Result<Vec<Module>> {
             enabled: !path.join("disable").exists() && !path.join("remove").exists(),
             has64: path.join("zygisk/arm64-v8a.so").is_file(),
             has32: path.join("zygisk/armeabi-v7a.so").is_file(),
+            has_native: path.join("zn_modules.txt").is_file(),
             has_mounts: !path.join("skip_mount").exists()
                 && ["system", "vendor", "product", "system_ext", "odm", "oem"]
                     .iter()
